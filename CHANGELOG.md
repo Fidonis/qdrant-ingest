@@ -12,6 +12,29 @@ based on merged pull requests; this file mirrors the published releases.
 
 <!-- Updated automatically by release-drafter as PRs are merged to `main`. -->
 
+## [0.3.1] - 2026-11-30
+
+A security release of the 0.3 line, which keeps the operator web interface
+that 1.0.0 removed. It carries no feature of 1.x; the configuration, the job
+catalog and the state database are unchanged.
+
+### Security
+- The image no longer ships dependencies with known critical or high
+  vulnerabilities that have a fix. Authlib moves from 1.7.2 to 1.9.5
+  (CVE-2026-96760), PyJWT from 2.13.0 to 2.15.1 (CVE-2026-102268) and
+  certifi from 2026.7.22 to 2026.10.23 (GHSA-6q48-6c7w-9gw2), as in 1.0.1;
+  dnspython moves from 2.8.0 to 2.9.2, mcp from 1.29.0 to 1.30.0, joserfc
+  from 1.7.4 to 1.7.5 and urllib3 from 2.7.0 to 2.8.0. No other locked
+  package changes.
+- The bundled rclone binary moves from 1.71.1 to 1.76.0 (CVE-2026-41176,
+  CVE-2026-41179, CVE-2026-49980, CVE-2026-88018, CVE-2026-88044), which
+  also replaces the grpc and Go standard library versions compiled into it.
+  1.75.2, the version of 1.0.1, still carries findings with a fix in its Go
+  standard library and golang.org/x/net.
+- The image is built on the current `python:3.12-slim` (Debian 13.8) and
+  raises libzstd1 to the Debian security version 1.5.7+dfsg-1+deb13u1
+  (CVE-2026-124851).
+
 ## [0.3.0] - 2026-09-04
 
 ### Added
@@ -140,7 +163,8 @@ First release.
 - Signed multi-arch images published to GHCR on release, and MCP registry
   publication under `de.fidonis/qdrant-ingest`
 
-[Unreleased]: https://github.com/Fidonis/qdrant-ingest/compare/v0.3.0...main
+[Unreleased]: https://github.com/Fidonis/qdrant-ingest/compare/v0.3.1...main
+[0.3.1]: https://github.com/Fidonis/qdrant-ingest/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/Fidonis/qdrant-ingest/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Fidonis/qdrant-ingest/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/Fidonis/qdrant-ingest/compare/v0.1.1...v0.1.2
