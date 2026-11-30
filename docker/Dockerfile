@@ -99,7 +99,16 @@ ENV PYTHONUNBUFFERED=1 \
 # rclone runs as a subprocess at the start of each ingestion run, inside the
 # run's causal chain. Copying the pinned static binary keeps source
 # synchronisation reproducible with the image itself.
-COPY --from=rclone/rclone:1.71.1 /usr/local/bin/rclone /usr/local/bin/rclone
+COPY --from=rclone/rclone:1.76.0 /usr/local/bin/rclone /usr/local/bin/rclone
+
+# Debian security fixes the base image does not carry yet, each raised to
+# exactly the fixed version (nothing else is upgraded):
+#   libzstd1 1.5.7+dfsg-1+deb13u1  CVE-2026-124851
+# Drop a line once the python:3.12-slim base ships the version itself.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends --only-upgrade \
+        libzstd1=1.5.7+dfsg-1+deb13u1 \
+    && rm -rf /var/lib/apt/lists/*
 
 # The ingester needs no root capabilities; run it as an unprivileged user.
 #
