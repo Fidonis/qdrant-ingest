@@ -40,11 +40,13 @@ jobs:
         with:
           images: ghcr.io/${{ github.repository }}
           # The 0.3 line is a maintenance line below the current major version, so its
-          # releases never move the `latest` tag.
+          # releases never move the `latest` tag. The action adds `latest` to semver
+          # tags by default (flavor latest=auto), so the flavor turns it off.
+          flavor: |
+            latest=false
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest,enable=false
 
       - name: Build and push
         id: push
