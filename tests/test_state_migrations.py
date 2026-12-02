@@ -75,6 +75,35 @@ def test_a_v1_database_gains_the_progress_columns_and_keeps_its_runs(tmp_path: P
         store.close()
     conn = sqlite3.connect(db_path)
     try:
-        assert current_version(conn) == LATEST_VERSION == 2
+        assert current_version(conn) == LATEST_VERSION == 3
     finally:
         conn.close()
+
+
+def test_a_v2_database_gains_the_rights_hash_and_keeps_its_documents(tmp_path: Path) -> None:
+    """Documents written before v3 read back with no rights hash."""
+    from state.migrations import _V1, _V2
+
+    db_path = tmp_path / "ingest.db"
+    conn = sqlite3.connect(db_path, isolation_level=None)
+    for statement in (*_V1, *_V2):
+        conn.execute(statement)
+    conn.execute("INSERT INTO schema_meta (key, value) VALUES ('schema_version', '2')")
+    conn.execute(
+        "INSERT INTO documents (job_id, collection, source, rel_path, size, mtime_ns, "
+        "content_sha, params_sha, status, last_run_id, indexed_at) VALUES "
+        "('job-a', 'col-a', 'local://a/x.md', 'x.md', 1, 1, 'c', 'p', 'indexed', 'r', 't')"
+    )
+    conn.close()
+
+    store = StateStore(db_path)
+    try:
+        row = store.get_document("job-a", "local://a/x.md")
+        assert row is not None
+        assert row.rights_sha is None
+        row.rights_sha = "abc"
+        store.upsert_document(row)
+        again = store.get_document("job-a", "local://a/x.md")
+        assert again is not None and again.rights_sha == "abc"
+    finally:
+        store.close()

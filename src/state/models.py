@@ -47,6 +47,8 @@ class DocumentRow:
     media_type: str | None = None
     chunk_count: int = 0
     last_error: str | None = None
+    # Hash of the access fields last written for this document; None: none.
+    rights_sha: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
