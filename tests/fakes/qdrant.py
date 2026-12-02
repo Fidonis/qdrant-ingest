@@ -62,6 +62,7 @@ class FakeQdrant:
         #          "indexes": set[str]}
         self.collections: dict[str, dict[str, Any]] = {}
         self.upsert_calls = 0
+        self.set_payload_calls = 0
         self.raise_on_get_collections: Exception | None = None
 
     # ── collection lifecycle ─────────────────────────────────────────────────
@@ -126,6 +127,29 @@ class FakeQdrant:
         ]
         for point_id in doomed:
             del store[point_id]
+
+    def set_payload(
+        self, collection_name: str, payload: dict[str, Any], points: Any, wait: bool = True
+    ) -> None:
+        self.set_payload_calls += 1
+        for record in self._selected(collection_name, points):
+            record["payload"].update(payload)
+
+    def delete_payload(
+        self, collection_name: str, keys: list[str], points: Any, wait: bool = True
+    ) -> None:
+        self.set_payload_calls += 1
+        for record in self._selected(collection_name, points):
+            for key in keys:
+                record["payload"].pop(key, None)
+
+    def _selected(self, collection_name: str, points: Any) -> list[dict[str, Any]]:
+        store = self.collections[collection_name]["points"]
+        return [
+            record
+            for record in store.values()
+            if filter_matches(points.filter, record["payload"])
+        ]
 
     def retrieve(
         self, collection_name: str, ids: list[Any], with_payload: bool = True
