@@ -12,6 +12,23 @@ based on merged pull requests; this file mirrors the published releases.
 
 <!-- Updated automatically by release-drafter as PRs are merged to `main`. -->
 
+## [0.3.2] - 2026-12-04
+
+A security release of the 0.3 line. It carries no feature of 1.x; the
+configuration, the job catalog and the state database are unchanged.
+
+### Security
+- The image raises `libssl3t64`, `openssl` and `openssl-provider-legacy` to
+  exactly 3.5.10-1~deb13u1 (CVE-2026-107494 and CVE-2026-124709, HIGH;
+  DSA-6682-1), the fixed OpenSSL of Debian 13. The `python:3.12-slim` base
+  carries 3.5.9-1~deb13u1 and no rebuilt base image exists yet.
+- The image now pins its base images by the digest of their image index, the
+  index each tag pointed to on 2026-12-04, so a rebuild of this release starts
+  from the same bases: `python:3.12-slim` in the three Python stages
+  (`sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016`) and `node:20-slim`
+  in the CSS build stage (`sha256:2cf067cfed83d5ea958367df9f966191a942351a2df77d6f0193e162b5febfc0`).
+  The dependencies and the `libzstd1` upgrade stay as in 0.3.1.
+
 ## [0.3.1] - 2026-11-30
 
 A security release of the 0.3 line, which keeps the operator web interface
@@ -163,7 +180,8 @@ First release.
 - Signed multi-arch images published to GHCR on release, and MCP registry
   publication under `de.fidonis/qdrant-ingest`
 
-[Unreleased]: https://github.com/Fidonis/qdrant-ingest/compare/v0.3.1...main
+[Unreleased]: https://github.com/Fidonis/qdrant-ingest/compare/v0.3.2...main
+[0.3.2]: https://github.com/Fidonis/qdrant-ingest/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/Fidonis/qdrant-ingest/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/Fidonis/qdrant-ingest/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Fidonis/qdrant-ingest/compare/v0.1.2...v0.2.0
