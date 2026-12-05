@@ -22,12 +22,12 @@ from typing import Literal
 
 from qdrant_client.models import PointStruct
 
-from catalog.schema import JobConfig, LocalSource
+from catalog.schema import ACCESS_FIELDS, JobConfig, LocalSource
 from chunk import chunk_paragraphs
 from config import Settings
 from embed.client import EmbedderProtocol, EmbeddingUnavailableError
 from engine.guards import check_vanished_deletion
-from engine.modes import job_params_sha, sha256_file, sha256_text
+from engine.modes import access_sha, job_params_sha, sha256_file, sha256_text
 from engine.progress import DEFAULT_INTERVAL, ProgressFlusher
 from extract import ProcessedFile, TikaClient, TikaError, process_file
 from sources import ScannedFile, scan_tree, sync_job
@@ -68,6 +68,9 @@ class JobRunner:
         self._tika = tika
         self._embedder_factory = embedder_factory
         self._sync: SyncFn = sync_fn if sync_fn is not None else sync_job
+        # Documents whose access fields a run rewrote without re-embedding,
+        # per run id; reported as one event when the scan ends.
+        self._access_updates: dict[str, int] = {}
 
     # ── public entry ─────────────────────────────────────────────────────────
 
@@ -249,6 +252,15 @@ class JobRunner:
             )
 
         run.files_done = len(files)
+        access_updates = self._access_updates.pop(run.run_id, 0)
+        if access_updates:
+            verb = "would update" if dry_run else "updated"
+            self._state.add_event(
+                run.run_id,
+                "info",
+                f"{verb} the access fields of {access_updates} unchanged documents "
+                "without re-embedding",
+            )
         if not dry_run and (mode == "full" or (mode == "upsert" and delete_vanished)):
             progress.phase("cleaning up")
 
@@ -347,6 +359,7 @@ class JobRunner:
             and state_row.mtime_ns == file.mtime_ns
         ):
             run.docs_unchanged += 1
+            self._reconcile_access(writer, job, run, state_row, file, source, dry_run=dry_run)
             return {source} | self._embedded_sources_in_state(job, source)
 
         content_sha = sha256_file(file.abs_path)
@@ -363,6 +376,7 @@ class JobRunner:
                 state_row.mtime_ns = file.mtime_ns
                 self._state.upsert_document(state_row)
             run.docs_unchanged += 1
+            self._reconcile_access(writer, job, run, state_row, file, source, dry_run=dry_run)
             return {source} | self._embedded_sources_in_state(job, source)
 
         try:
@@ -439,6 +453,7 @@ class JobRunner:
                 state_row.content_sha = content_sha
                 self._state.upsert_document(state_row)
             run.docs_unchanged += 1
+            self._reconcile_access(writer, job, run, state_row, file, source, dry_run=dry_run)
             return {source} | self._embedded_sources_in_state(job, source)
 
         if dry_run:
@@ -514,6 +529,9 @@ class JobRunner:
 
         file_mtime_iso = datetime.fromtimestamp(file.mtime_ns / 1e9, tz=UTC).isoformat()
         ingested_at = now_iso()
+        # From the scanned file, not rel_path: an embedded document takes the
+        # rights of its container.
+        access = job.target.access_payload(file.rel_path)
         file_name = rel_path.rsplit("/", 1)[-1]
         points = []
         for index, (chunk, vector) in enumerate(zip(chunks, vectors, strict=True)):
@@ -537,8 +555,7 @@ class JobRunner:
                 "ingested_at": ingested_at,
                 "embedding_model": model,
             }
-            if job.target.acl_tags:
-                payload["acl_tags"] = list(job.target.acl_tags)
+            payload.update(access)
             payload.update(job.target.extra_payload)
             points.append(
                 PointStruct(id=point_id(job.id, source, index), vector=vector, payload=payload)
@@ -561,8 +578,44 @@ class JobRunner:
             media_type=processed.media_type,
             chunk_count=len(points),
             rel_path=rel_path,
+            rights_sha=access_sha(access),
         )
         return True
+
+    def _reconcile_access(
+        self,
+        writer: QdrantWriter,
+        job: JobConfig,
+        run: RunRow,
+        state_row: DocumentRow,
+        file: ScannedFile,
+        source: str,
+        *,
+        dry_run: bool,
+    ) -> None:
+        """Bring the access fields of an unchanged document up to date.
+
+        A change of acl_tags, acl_users, acl_groups or acl_rules in jobs.yaml
+        does not change a file, so the change detection above would keep the
+        old rights forever. The fields are rewritten in place instead, for the
+        document and its embedded documents, without extraction or embedding.
+        """
+        if state_row.status != "indexed":
+            return
+        access = job.target.access_payload(file.rel_path)
+        sha = access_sha(access)
+        if state_row.rights_sha == sha:
+            return
+        self._access_updates[run.run_id] = self._access_updates.get(run.run_id, 0) + 1
+        if dry_run:
+            return
+        sources = [source, *sorted(self._embedded_sources_in_state(job, source))]
+        writer.set_access(job.target.collection, job.id, sources, access, ACCESS_FIELDS)
+        for each in sources:
+            row = state_row if each == source else self._state.get_document(job.id, each)
+            if row is not None:
+                row.rights_sha = sha
+                self._state.upsert_document(row)
 
     def _index_embedded(
         self,
@@ -678,6 +731,7 @@ class JobRunner:
         chunk_count: int = 0,
         last_error: str | None = None,
         rel_path: str | None = None,
+        rights_sha: str | None = None,
     ) -> None:
         self._state.upsert_document(
             DocumentRow(
@@ -696,5 +750,6 @@ class JobRunner:
                 last_error=last_error,
                 last_run_id=run.run_id,
                 indexed_at=now_iso(),
+                rights_sha=rights_sha,
             )
         )

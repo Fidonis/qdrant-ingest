@@ -74,7 +74,9 @@ the run log, and reconstructs the known set from the facet.
 `append` never updates and never deletes. A changed document is counted as
 `docs_skipped_changed` in the run report, so operators can see the index
 drifting away from the source — the usual surprise with append-only
-pipelines.
+pipelines. The same holds for a change to the access fields in `jobs.yaml`:
+it reaches only documents added after it (see
+[Access fields](jobs-yaml.md#access-fields)).
 
 ## `upsert` — add and update
 
@@ -84,7 +86,8 @@ take the collection lock SHARED
 sync(); ensure_collection()
 
 for each file:
-    unchanged?  → skip (see change detection)
+    unchanged?  → skip (see change detection); if its access fields
+                  differ from the ones last written, rewrite only those
     otherwise   → extract → chunk → embed
                   → delete_by(ingest_job == job AND source == s) → upsert
                   → commit the state row
