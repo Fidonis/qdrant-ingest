@@ -12,6 +12,25 @@ based on merged pull requests; this file mirrors the published releases.
 
 <!-- Updated automatically by release-drafter as PRs are merged to `main`. -->
 
+## [1.1.1] - 2026-12-05
+
+A security release of the 1.1 line. The image takes the operating system and
+rclone fixes of 0.3.1 and 0.3.2; the Python dependencies, the configuration,
+the job catalog and the state database are unchanged.
+
+### Security
+- The image raises `libssl3t64`, `openssl` and `openssl-provider-legacy` to
+  exactly 3.5.10-1~deb13u1 (CVE-2026-107494 and CVE-2026-124709, HIGH;
+  DSA-6682-1), the fixed OpenSSL of Debian 13, and `libzstd1` to
+  1.5.7+dfsg-1+deb13u1 (CVE-2026-124851). The `python:3.12-slim` base
+  carries OpenSSL 3.5.9-1~deb13u1.
+- The bundled rclone binary moves from 1.75.2 to 1.76.0. 1.75.2 carries
+  findings with a fix in its Go standard library and `golang.org/x/net`;
+  1.76.0 is the version that 0.3.1 and 0.3.2 ship.
+- The image now pins its `python:3.12-slim` base by the digest of its image
+  index, the same index as 0.3.2, so a rebuild of this release starts from
+  the same base: `sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016` in both stages.
+
 ## [1.1.0] - 2026-11-21
 
 ### Added
@@ -250,7 +269,8 @@ First release.
 - Signed multi-arch images published to GHCR on release, and MCP registry
   publication under `de.fidonis/qdrant-ingest`
 
-[Unreleased]: https://github.com/Fidonis/qdrant-ingest/compare/v1.1.0...main
+[Unreleased]: https://github.com/Fidonis/qdrant-ingest/compare/v1.1.1...main
+[1.1.1]: https://github.com/Fidonis/qdrant-ingest/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/Fidonis/qdrant-ingest/compare/v1.0.1...v1.1.0
 [1.0.1]: https://github.com/Fidonis/qdrant-ingest/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/Fidonis/qdrant-ingest/compare/v0.3.0...v1.0.0
