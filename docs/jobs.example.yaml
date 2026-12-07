@@ -74,6 +74,12 @@ jobs:
   #     collection: corporate-knowledge
   #     connection: primary
   #     acl_tags: ["dept:finance"]
+  #     # Optional: who may read the documents; the longest matching
+  #     # prefix replaces the job-wide lists.
+  #     acl_groups: ["/finance"]
+  #     acl_rules:
+  #       - prefix: board
+  #         groups: ["/board"]
   #   mode: upsert
   #   schedule:
   #     cron: "0 2 * * *"

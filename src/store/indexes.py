@@ -10,7 +10,15 @@ from qdrant_client.models import PayloadSchemaType
 
 # source: list_documents facets on it. ingest_job / ingest_run: job scoping
 # and the generation sweep. acl_tags: doc_policy MatchAny filtering.
-PAYLOAD_INDEX_FIELDS: tuple[str, ...] = ("source", "ingest_job", "ingest_run", "acl_tags")
+# acl_users / acl_groups: the identity filter of qdrant-mcp-rbac.
+PAYLOAD_INDEX_FIELDS: tuple[str, ...] = (
+    "source",
+    "ingest_job",
+    "ingest_run",
+    "acl_tags",
+    "acl_users",
+    "acl_groups",
+)
 
 
 def ensure_payload_indexes(client: QdrantClient, collection: str) -> None:

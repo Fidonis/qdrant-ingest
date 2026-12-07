@@ -10,6 +10,7 @@ say.
 """
 
 import hashlib
+import json
 from pathlib import Path
 
 from catalog.schema import JobConfig
@@ -56,3 +57,14 @@ def job_params_sha(job: JobConfig, settings: Settings) -> str:
         str(job.expand_embedded),
     )
     return sha256_bytes("|".join(parts).encode("utf-8"))
+
+
+def access_sha(access: dict[str, list[str]]) -> str | None:
+    """Hash of a document's access fields; None when it has none.
+
+    None matches the empty ``rights_sha`` of rows written before the column
+    existed, so documents of jobs without access fields are never touched.
+    """
+    if not access:
+        return None
+    return sha256_bytes(json.dumps(access, sort_keys=True).encode("utf-8"))
