@@ -12,6 +12,23 @@ based on merged pull requests; this file mirrors the published releases.
 
 <!-- Updated automatically by release-drafter as PRs are merged to `main`. -->
 
+## [0.3.3] - 2026-12-12
+
+A security release of the 0.3 line. It carries no feature of 1.x; the
+configuration, the job catalog and the state database are unchanged.
+
+### Security
+- The image raises `libc6` and `libc-bin` to exactly 2.41-12+deb13u6, the
+  fixed glibc of Debian 13: CVE-2026-136270 (HIGH) and CVE-2026-84243,
+  CVE-2026-115819, CVE-2026-121757, CVE-2026-121758, CVE-2026-124024,
+  CVE-2026-100290 and CVE-2026-126765 (MEDIUM and LOW).
+- The image raises `login.defs` and `passwd` to exactly 1:4.17.4-2+deb13u1
+  (CVE-2026-135901, LOW).
+- The pinned `python:3.12-slim` base carries 2.41-12+deb13u5 and 1:4.17.4-2,
+  and no rebuilt base image exists yet. Nothing else changes: the base
+  digests, the dependencies, rclone and the OpenSSL and `libzstd1` upgrades
+  stay as in 0.3.2.
+
 ## [0.3.2] - 2026-12-04
 
 A security release of the 0.3 line. It carries no feature of 1.x; the
@@ -180,7 +197,8 @@ First release.
 - Signed multi-arch images published to GHCR on release, and MCP registry
   publication under `de.fidonis/qdrant-ingest`
 
-[Unreleased]: https://github.com/Fidonis/qdrant-ingest/compare/v0.3.2...main
+[Unreleased]: https://github.com/Fidonis/qdrant-ingest/compare/v0.3.3...main
+[0.3.3]: https://github.com/Fidonis/qdrant-ingest/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/Fidonis/qdrant-ingest/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/Fidonis/qdrant-ingest/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/Fidonis/qdrant-ingest/compare/v0.2.0...v0.3.0
