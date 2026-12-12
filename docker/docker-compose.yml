@@ -9,7 +9,7 @@ services:
     build:
       context: ..
       dockerfile: docker/Dockerfile
-    image: qdrant-ingest:v0.3.2
+    image: qdrant-ingest:v0.3.3
     restart: unless-stopped
     stop_grace_period: 60s
     env_file:
