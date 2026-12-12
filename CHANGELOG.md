@@ -12,6 +12,25 @@ based on merged pull requests; this file mirrors the published releases.
 
 <!-- Updated automatically by release-drafter as PRs are merged to `main`. -->
 
+## [1.1.2] - 2026-12-12
+
+A security release of the 1.1 line. The configuration, the job catalog and
+the state database are unchanged.
+
+### Security
+- The image raises `libc6` and `libc-bin` to exactly 2.41-12+deb13u6, the
+  fixed glibc of Debian 13: CVE-2026-136270 (HIGH) and CVE-2026-84243,
+  CVE-2026-115819, CVE-2026-121757, CVE-2026-121758, CVE-2026-124024,
+  CVE-2026-100290 and CVE-2026-126765 (MEDIUM and LOW), and `login.defs` and
+  `passwd` to exactly 1:4.17.4-2+deb13u1 (CVE-2026-135901, LOW). The pinned
+  `python:3.12-slim` base carries 2.41-12+deb13u5 and 1:4.17.4-2.
+- Four locked Python dependencies with high vulnerabilities move to the
+  versions the 0.3 line has carried since 0.3.1: dnspython 2.8.0 → 2.9.2
+  (CVE-2026-114605, CVE-2026-128089), joserfc 1.7.4 → 1.7.5
+  (CVE-2026-119283), mcp 1.29.0 → 1.30.0 (CVE-2026-115563) and urllib3
+  2.7.0 → 2.8.0 (CVE-2026-97687, CVE-2026-97689). No other locked package
+  changes; the base digest and rclone 1.76.0 stay as in 1.1.1.
+
 ## [1.1.1] - 2026-12-05
 
 A security release of the 1.1 line. The image takes the operating system and
@@ -269,7 +288,8 @@ First release.
 - Signed multi-arch images published to GHCR on release, and MCP registry
   publication under `de.fidonis/qdrant-ingest`
 
-[Unreleased]: https://github.com/Fidonis/qdrant-ingest/compare/v1.1.1...main
+[Unreleased]: https://github.com/Fidonis/qdrant-ingest/compare/v1.1.2...main
+[1.1.2]: https://github.com/Fidonis/qdrant-ingest/compare/v1.1.1...v1.1.2
 [1.1.1]: https://github.com/Fidonis/qdrant-ingest/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/Fidonis/qdrant-ingest/compare/v1.0.1...v1.1.0
 [1.0.1]: https://github.com/Fidonis/qdrant-ingest/compare/v1.0.0...v1.0.1
