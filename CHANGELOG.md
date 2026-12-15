@@ -12,6 +12,11 @@ based on merged pull requests; this file mirrors the published releases.
 
 <!-- Updated automatically by release-drafter as PRs are merged to `main`. -->
 
+### Security
+- The image raises `login.defs` and `passwd` to exactly 1:4.17.5-0+deb13u1
+  (CVE-2026-135901, CVE-2026-150246). Debian replaced the version pinned
+  before in its archive, so the image could no longer be built.
+
 ## [1.1.2] - 2026-12-12
 
 A security release of the 1.1 line. The configuration, the job catalog and
