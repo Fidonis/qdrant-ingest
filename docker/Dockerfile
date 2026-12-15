@@ -44,8 +44,8 @@ COPY --from=rclone/rclone:1.76.0 /usr/local/bin/rclone /usr/local/bin/rclone
 #   openssl-provider-legacy  3.5.10-1~deb13u1      CVE-2026-107494, CVE-2026-124709 (DSA-6682-1)
 #   libc6                    2.41-12+deb13u6       CVE-2026-136270 and seven lower glibc CVEs
 #   libc-bin                 2.41-12+deb13u6       CVE-2026-136270 and seven lower glibc CVEs
-#   login.defs               1:4.17.4-2+deb13u1    CVE-2026-135901
-#   passwd                   1:4.17.4-2+deb13u1    CVE-2026-135901
+#   login.defs               1:4.17.5-0+deb13u1    CVE-2026-135901, CVE-2026-150246 (DSA-6714-1)
+#   passwd                   1:4.17.5-0+deb13u1    CVE-2026-135901, CVE-2026-150246 (DSA-6714-1)
 # Drop a line once the python:3.12-slim base ships the version itself.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends --only-upgrade \
@@ -55,8 +55,8 @@ RUN apt-get update \
         openssl-provider-legacy=3.5.10-1~deb13u1 \
         libc6=2.41-12+deb13u6 \
         libc-bin=2.41-12+deb13u6 \
-        login.defs=1:4.17.4-2+deb13u1 \
-        passwd=1:4.17.4-2+deb13u1 \
+        login.defs=1:4.17.5-0+deb13u1 \
+        passwd=1:4.17.5-0+deb13u1 \
     && rm -rf /var/lib/apt/lists/*
 
 # The ingester needs no root capabilities; run it as an unprivileged user.
