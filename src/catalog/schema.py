@@ -6,6 +6,7 @@ silently ignored setting.
 """
 
 import re
+import unicodedata
 from typing import Annotated, ClassVar, Literal
 
 from pydantic import (
@@ -13,6 +14,7 @@ from pydantic import (
     ConfigDict,
     Field,
     JsonValue,
+    StringConstraints,
     field_validator,
     model_validator,
 )
@@ -26,7 +28,13 @@ Slug = Annotated[str, Field(pattern=SLUG_PATTERN)]
 
 # Payload keys owned by the ingestion contract; extra_payload may not shadow
 # them because qdrant-mcp-rbac and the generation sweep depend on their values.
-RESERVED_PAYLOAD_KEYS = frozenset({"text", "source", "ingest_job", "ingest_run", "acl_tags"})
+RESERVED_PAYLOAD_KEYS = frozenset(
+    {"text", "source", "ingest_job", "ingest_run", "acl_tags", "acl_users", "acl_groups"}
+)
+
+# The payload fields that decide who may read a point. Kept apart from the
+# other payload so a change to them alone is applied without re-embedding.
+ACCESS_FIELDS: tuple[str, ...] = ("acl_tags", "acl_users", "acl_groups")
 
 _EVERY_RE = re.compile(r"^(\d+)(s|m|h|d)$")
 _EVERY_FACTORS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
@@ -172,13 +180,87 @@ class FiltersConfig(_StrictModel):
     max_file_bytes: int | None = Field(default=None, ge=1)
 
 
+# A person or group as the consumer compares it: exactly, so stray blanks would
+# silently match nobody.
+AclName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+
+class AclRule(_StrictModel):
+    """Who may read the files below one folder of the source."""
+
+    prefix: str = Field(min_length=1)
+    users: list[AclName] = Field(default_factory=list)
+    groups: list[AclName] = Field(default_factory=list)
+
+    @field_validator("prefix")
+    @classmethod
+    def _normalized_prefix(cls, value: str) -> str:
+        prefix = unicodedata.normalize("NFC", value.strip("/"))
+        if not prefix:
+            raise ValueError("prefix must name a folder or file below the source root")
+        if any(part in ("", ".", "..") for part in prefix.split("/")):
+            raise ValueError("prefix must be a plain relative path without '.' or '..'")
+        return prefix
+
+    def matches(self, rel_path: str) -> bool:
+        """True for the path itself and everything below it, by whole segments.
+
+        Compared in composed form (NFC): some systems store an umlaut as letter
+        plus accent, and the rule for such a folder must still apply.
+        """
+        path = unicodedata.normalize("NFC", rel_path)
+        return path == self.prefix or path.startswith(self.prefix + "/")
+
+
 class TargetConfig(_StrictModel):
     collection: str = Field(pattern=COLLECTION_PATTERN)
     # Name of a connection in connections.yaml. Required -- there is no implicit
     # default instance. The loader checks that the name actually resolves.
     connection: Slug
     acl_tags: list[str] = Field(default_factory=list)
+    # Persons and groups that may read every file of the job, unless a rule in
+    # acl_rules names the file's folder.
+    acl_users: list[AclName] = Field(default_factory=list)
+    acl_groups: list[AclName] = Field(default_factory=list)
+    acl_rules: list[AclRule] = Field(default_factory=list)
     extra_payload: dict[str, JsonValue] = Field(default_factory=dict)
+
+    @field_validator("acl_rules")
+    @classmethod
+    def _unique_prefixes(cls, value: list[AclRule]) -> list[AclRule]:
+        seen: set[str] = set()
+        for rule in value:
+            if rule.prefix in seen:
+                raise ValueError(f"acl_rules names prefix '{rule.prefix}' twice")
+            seen.add(rule.prefix)
+        return value
+
+    @property
+    def has_rights(self) -> bool:
+        """True when the job describes persons or groups at all."""
+        return bool(self.acl_users or self.acl_groups or self.acl_rules)
+
+    def access_payload(self, rel_path: str) -> dict[str, list[str]]:
+        """The access fields of a file's points; empty when the job sets none.
+
+        The rule with the longest prefix matching ``rel_path`` replaces the
+        job-wide lists, so a folder can be narrower than its parent. Persons and
+        groups are sorted and de-duplicated, so equal rights hash equally;
+        ``acl_tags`` stay exactly as configured, as earlier releases wrote them.
+        """
+        payload: dict[str, list[str]] = {}
+        if self.acl_tags:
+            payload["acl_tags"] = list(self.acl_tags)
+        if not self.has_rights:
+            return payload
+        users, groups = self.acl_users, self.acl_groups
+        matching = [rule for rule in self.acl_rules if rule.matches(rel_path)]
+        if matching:
+            rule = max(matching, key=lambda r: len(r.prefix))
+            users, groups = rule.users, rule.groups
+        payload["acl_users"] = sorted(set(users))
+        payload["acl_groups"] = sorted(set(groups))
+        return payload
 
     @field_validator("extra_payload")
     @classmethod

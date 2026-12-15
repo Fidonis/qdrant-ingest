@@ -84,6 +84,7 @@ what lets several jobs share one collection: a job's scope is
 | `text` | the chunk itself |
 | `source` | canonical document URI, unique per collection, keyword-indexed |
 | `acl_tags` | optional access tags, keyword-indexed |
+| `acl_users` / `acl_groups` | optional persons and groups allowed to read the document, keyword-indexed; set per job or per folder, see [Access fields](docs/jobs-yaml.md#access-fields) |
 | `ingest_job` / `ingest_run` | job scope and generation, keyword-indexed |
 | `title`, `file_name`, `rel_path`, `source_label` | provenance |
 | `chunk_index`, `total_chunks`, `file_type`, `media_type` | chunk metadata |

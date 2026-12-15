@@ -22,12 +22,12 @@ from typing import Literal
 
 from qdrant_client.models import PointStruct
 
-from catalog.schema import JobConfig, LocalSource
+from catalog.schema import ACCESS_FIELDS, JobConfig, LocalSource
 from chunk import chunk_paragraphs
 from config import Settings
 from embed.client import EmbedderProtocol, EmbeddingUnavailableError
 from engine.guards import check_vanished_deletion
-from engine.modes import job_params_sha, sha256_file, sha256_text
+from engine.modes import access_sha, job_params_sha, sha256_file, sha256_text
 from engine.progress import DEFAULT_INTERVAL, ProgressFlusher
 from extract import ProcessedFile, TikaClient, TikaError, process_file
 from sources import ScannedFile, scan_tree, sync_job
@@ -68,6 +68,9 @@ class JobRunner:
         self._tika = tika
         self._embedder_factory = embedder_factory
         self._sync: SyncFn = sync_fn if sync_fn is not None else sync_job
+        # Documents whose access fields a run rewrote without re-embedding,
+        # per run id; reported as one event when the scan ends.
+        self._access_updates: dict[str, int] = {}
 
     # ── public entry ─────────────────────────────────────────────────────────
 
@@ -209,6 +212,8 @@ class JobRunner:
         )
         files = scan_tree(scan_root, job.filters)
         run.files_seen = len(files)
+        if files and delete_vanished:  # a batch caller feeds only part of the tree
+            self._warn_unused_rules(job, run, files)
         progress.phase("embedding")
 
         params_sha = job_params_sha(job, settings)
@@ -249,6 +254,15 @@ class JobRunner:
             )
 
         run.files_done = len(files)
+        access_updates = self._access_updates.pop(run.run_id, 0)
+        if access_updates:
+            verb = "would update" if dry_run else "updated"
+            self._state.add_event(
+                run.run_id,
+                "info",
+                f"{verb} the access fields of {access_updates} indexed documents "
+                "without re-embedding",
+            )
         if not dry_run and (mode == "full" or (mode == "upsert" and delete_vanished)):
             progress.phase("cleaning up")
 
@@ -264,6 +278,24 @@ class JobRunner:
 
         if not dry_run:
             writer.upsert_meta(collection, model, vector_dim)
+
+    def _warn_unused_rules(
+        self, job: JobConfig, run: RunRow, files: Sequence[ScannedFile]
+    ) -> None:
+        """Report access rules that no scanned file falls under.
+
+        A misspelt prefix leaves its folder with the job-wide rights, which are
+        usually the wider ones, so it must not go unnoticed.
+        """
+        for rule in job.target.acl_rules:
+            if not any(rule.matches(file.rel_path) for file in files):
+                self._state.add_event(
+                    run.run_id,
+                    "warning",
+                    f"acl_rules: no scanned file lies below '{rule.prefix}', so the rule "
+                    "has no effect; prefixes are compared exactly, upper and lower case "
+                    "included",
+                )
 
     def _append_known_sources(
         self, writer: QdrantWriter, job: JobConfig, run: RunRow, collection: str
@@ -331,11 +363,24 @@ class JobRunner:
     ) -> set[str]:
         """Returns every source this file accounts for (itself + embedded)."""
         state_row = self._state.get_document(job.id, source)
+        # First, whatever becomes of the file below: a version that fails to
+        # extract or embed, or is skipped now, leaves the points of the last good
+        # version searchable, and those must not keep rights that were withdrawn.
+        if state_row is not None:
+            self._reconcile_access(writer, job, run, state_row, file, source, dry_run=dry_run)
+        written_rights = state_row.rights_sha if state_row is not None else None
 
         if file.size > max_bytes:
             if not dry_run:
                 self._save_row(
-                    job, run, file, source, "skipped_too_large", params_sha, content_sha="-"
+                    job,
+                    run,
+                    file,
+                    source,
+                    "skipped_too_large",
+                    params_sha,
+                    content_sha="-",
+                    rights_sha=written_rights,
                 )
             return {source}
 
@@ -381,6 +426,7 @@ class JobRunner:
                     params_sha,
                     content_sha=content_sha,
                     last_error=str(exc),
+                    rights_sha=written_rights,
                 )
             self._state.add_event(
                 run.run_id, "error", f"extraction failed: {exc}", source=source
@@ -398,6 +444,7 @@ class JobRunner:
                     params_sha,
                     content_sha=content_sha,
                     media_type=processed.media_type,
+                    rights_sha=written_rights,
                 )
             return {source}
 
@@ -421,6 +468,7 @@ class JobRunner:
                     params_sha,
                     content_sha=content_sha,
                     media_type=processed.media_type,
+                    rights_sha=written_rights,
                 )
             return {source}
 
@@ -494,6 +542,9 @@ class JobRunner:
 
         if len(vectors) != len(chunks):
             run.docs_failed += 1
+            # The points of the last good version stay, with the rights last
+            # written for them.
+            previous = self._state.get_document(job.id, source)
             self._save_row(
                 job,
                 run,
@@ -505,6 +556,7 @@ class JobRunner:
                 text_sha=text_sha,
                 media_type=processed.media_type,
                 last_error=f"{len(chunks)} chunks but {len(vectors)} vectors",
+                rights_sha=previous.rights_sha if previous is not None else None,
             )
             return False
 
@@ -514,6 +566,9 @@ class JobRunner:
 
         file_mtime_iso = datetime.fromtimestamp(file.mtime_ns / 1e9, tz=UTC).isoformat()
         ingested_at = now_iso()
+        # From the scanned file, not rel_path: an embedded document takes the
+        # rights of its container.
+        access = job.target.access_payload(file.rel_path)
         file_name = rel_path.rsplit("/", 1)[-1]
         points = []
         for index, (chunk, vector) in enumerate(zip(chunks, vectors, strict=True)):
@@ -537,8 +592,7 @@ class JobRunner:
                 "ingested_at": ingested_at,
                 "embedding_model": model,
             }
-            if job.target.acl_tags:
-                payload["acl_tags"] = list(job.target.acl_tags)
+            payload.update(access)
             payload.update(job.target.extra_payload)
             points.append(
                 PointStruct(id=point_id(job.id, source, index), vector=vector, payload=payload)
@@ -561,8 +615,46 @@ class JobRunner:
             media_type=processed.media_type,
             chunk_count=len(points),
             rel_path=rel_path,
+            rights_sha=access_sha(access),
         )
         return True
+
+    def _reconcile_access(
+        self,
+        writer: QdrantWriter,
+        job: JobConfig,
+        run: RunRow,
+        state_row: DocumentRow,
+        file: ScannedFile,
+        source: str,
+        *,
+        dry_run: bool,
+    ) -> None:
+        """Bring the access fields of a known document up to date.
+
+        A change of acl_tags, acl_users, acl_groups or acl_rules in jobs.yaml
+        does not change a file, so the change detection would keep the old
+        rights forever. The fields are rewritten in place instead, for the
+        document and its embedded documents, without extraction or embedding.
+
+        A row that is not indexed is reconciled as well: it may have points of
+        an earlier version. Without any, the write matches nothing.
+        """
+        access = job.target.access_payload(file.rel_path)
+        sha = access_sha(access)
+        if state_row.rights_sha == sha:
+            return
+        if state_row.status == "indexed" or state_row.rights_sha is not None:
+            self._access_updates[run.run_id] = self._access_updates.get(run.run_id, 0) + 1
+        if dry_run:
+            return
+        sources = [source, *sorted(self._embedded_sources_in_state(job, source))]
+        writer.set_access(job.target.collection, job.id, sources, access, ACCESS_FIELDS)
+        for each in sources:
+            row = state_row if each == source else self._state.get_document(job.id, each)
+            if row is not None:
+                row.rights_sha = sha
+                self._state.upsert_document(row)
 
     def _index_embedded(
         self,
@@ -678,6 +770,7 @@ class JobRunner:
         chunk_count: int = 0,
         last_error: str | None = None,
         rel_path: str | None = None,
+        rights_sha: str | None = None,
     ) -> None:
         self._state.upsert_document(
             DocumentRow(
@@ -696,5 +789,6 @@ class JobRunner:
                 last_error=last_error,
                 last_run_id=run.run_id,
                 indexed_at=now_iso(),
+                rights_sha=rights_sha,
             )
         )

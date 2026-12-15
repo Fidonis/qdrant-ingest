@@ -84,7 +84,13 @@ _V2: tuple[str, ...] = (
     "ALTER TABLE runs ADD COLUMN current TEXT",
 )
 
-MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = ((1, _V1), (2, _V2))
+# V3: the hash of a document's access fields (acl_tags, acl_users, acl_groups) as last
+# written to Qdrant. A difference on an unchanged document is applied with set_payload,
+# without re-embedding. NULL means "no access fields", which is what every row written
+# before this column existed had unless acl_tags were set (see engine.runner).
+_V3: tuple[str, ...] = ("ALTER TABLE documents ADD COLUMN rights_sha TEXT",)
+
+MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = ((1, _V1), (2, _V2), (3, _V3))
 
 LATEST_VERSION = MIGRATIONS[-1][0]
 

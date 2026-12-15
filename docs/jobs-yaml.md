@@ -102,7 +102,7 @@ jobs:
 | `description` | `""` | free text |
 | `source` | — | see below |
 | `filters` | `{}` | `include` / `exclude` globs, `max_file_bytes` |
-| `target` | — | `collection`, `connection` (**required** — a name from `connections.yaml`), `acl_tags`, `extra_payload` |
+| `target` | — | `collection`, `connection` (**required** — a name from `connections.yaml`), `acl_tags`, `acl_users`, `acl_groups`, `acl_rules`, `extra_payload`; see [Access fields](#access-fields) |
 | `mode` | — | `full`, `append`, or `upsert`, see [modes.md](modes.md) |
 | `full_scope` | `job` | `job` or `collection` (full runs only) |
 | `append_probe` | `auto` | `auto`, `state`, or `qdrant` (append runs only) |
@@ -116,6 +116,68 @@ jobs:
 
 Unknown keys are rejected everywhere, so a typo surfaces as a named error
 instead of a silently ignored setting.
+
+## Access fields
+
+Three payload fields describe who may read a point. The ingester writes them;
+whether they are enforced is up to the consumer (for example a gateway that
+narrows every search to the points listing the caller).
+
+| Field | Meaning |
+|---|---|
+| `acl_tags` | free-form tags, written exactly as configured |
+| `acl_users` | the persons who may read the document |
+| `acl_groups` | the groups whose members may read the document |
+
+`acl_users` and `acl_groups` on the target apply to every file of the job.
+`acl_rules` narrow or widen them per folder:
+
+```yaml
+target:
+  collection: team-files
+  connection: primary
+  acl_groups: ["/team"]
+  acl_rules:
+    - prefix: management             # this folder and everything below it
+      groups: ["/management"]
+    - prefix: management/personnel
+      users: ["jdoe"]
+      groups: []
+```
+
+- A rule matches a path relative to the source root that equals its `prefix`
+  or lies below it, by whole segments: `management` does not match
+  `management-old/x.pdf`.
+- The rule with the **longest** matching prefix replaces the job-wide lists
+  entirely; it does not add to them. A rule naming nobody makes its folder
+  readable by no one.
+- Prefixes are written without leading or trailing `/`, may not contain `.`
+  or `..` segments, and may appear only once. They are compared exactly,
+  upper and lower case included. A prefix that no scanned file falls under is
+  reported as a warning in the run log: its folder would keep the job-wide
+  rights.
+- Names are compared exactly by the consumer as well, so write them as its
+  identity provider does (Keycloak user names are lower case; a group may be
+  a full path such as `/team`). They are sorted and de-duplicated here.
+- Embedded documents (`expand_embedded`) carry the rights of the file that
+  contains them.
+- A job without `acl_users`, `acl_groups` and `acl_rules` writes neither
+  field, exactly as before.
+
+A change to any of these settings does not change the files, so it is not a
+reason to re-embed. In `upsert` runs the ingester notices that the rights of
+an indexed document differ from the ones it last wrote and rewrites only those
+payload fields, in place; the run log reports how many documents were updated,
+and a dry run reports how many would be. This includes documents whose current
+version cannot be indexed (extraction fails, the file is too large now): the
+last good version stays searchable, with the new rights. A `full` run re-indexes
+everything anyway. `append` runs never touch existing documents, so a rights
+change in an append job reaches only documents added afterwards; run the job
+once in `upsert` or `full` mode to apply it to the rest.
+
+Releases up to 1.1 kept no record of the access fields they wrote. If
+`acl_tags` were removed from a job before the upgrade, documents indexed until
+then still carry them; one `full` run drops them.
 
 ## Source types
 

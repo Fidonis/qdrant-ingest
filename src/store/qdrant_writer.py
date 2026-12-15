@@ -10,7 +10,7 @@ store/ids.py for why that is load-bearing.
 """
 
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 
 from qdrant_client import QdrantClient
 from qdrant_client.models import (
@@ -18,6 +18,7 @@ from qdrant_client.models import (
     FieldCondition,
     Filter,
     FilterSelector,
+    MatchAny,
     MatchValue,
     PointStruct,
     VectorParams,
@@ -165,6 +166,40 @@ class QdrantWriter:
             ),
             wait=True,
         )
+
+    def set_access(
+        self,
+        collection: str,
+        job_id: str,
+        sources: Sequence[str],
+        access: Mapping[str, list[str]],
+        managed: Sequence[str],
+    ) -> None:
+        """Rewrite the access fields of every point of ``sources``.
+
+        Fields in ``access`` are set; fields in ``managed`` that ``access``
+        lacks are removed. Vectors and every other payload field stay as they
+        are, so a rights change needs no re-embedding.
+        """
+        if not sources:
+            return
+        selector = FilterSelector(
+            filter=Filter(
+                must=[
+                    _job_filter(job_id),
+                    FieldCondition(key="source", match=MatchAny(any=list(sources))),
+                ]
+            )
+        )
+        if access:
+            self._client.set_payload(
+                collection_name=collection, payload=dict(access), points=selector, wait=True
+            )
+        stale = [key for key in managed if key not in access]
+        if stale:
+            self._client.delete_payload(
+                collection_name=collection, keys=stale, points=selector, wait=True
+            )
 
     def delete_job_points(self, collection: str, job_id: str) -> None:
         self._client.delete(
