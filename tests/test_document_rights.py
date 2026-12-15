@@ -87,6 +87,23 @@ def test_a_rule_matches_whole_path_segments_only() -> None:
     assert target.access_payload("x/10_GF/a.md")["acl_groups"] == ["/team"]
 
 
+def test_a_rule_matches_an_umlaut_in_either_unicode_form() -> None:
+    composed, decomposed = "Geschäftsführung", "Gescha\u0308ftsfu\u0308hrung"
+    for prefix, folder in [(composed, decomposed), (decomposed, composed)]:
+        target = _target(acl_groups=["/team"], acl_rules=[{"prefix": prefix, "groups": ["/gf"]}])
+        assert target.access_payload(f"{folder}/a.md")["acl_groups"] == ["/gf"]
+
+
+def test_names_are_stripped_and_blank_ones_refused() -> None:
+    target = _target(acl_users=[" alice "], acl_rules=[{"prefix": "a", "groups": ["/gf "]}])
+    assert target.access_payload("b.md")["acl_users"] == ["alice"]
+    assert target.access_payload("a/b.md")["acl_groups"] == ["/gf"]
+    for fields in ({"acl_users": [" "]}, {"acl_groups": [""]},
+                   {"acl_rules": [{"prefix": "a", "users": [""]}]}):
+        with pytest.raises(ValidationError):
+            _target(**fields)
+
+
 @pytest.mark.parametrize("prefix", ["", "/", "a//b", "a/../b", "./a", "a/."])
 def test_malformed_rule_prefixes_are_rejected(prefix: str) -> None:
     with pytest.raises(ValidationError, match="prefix"):
@@ -240,7 +257,7 @@ def test_a_rights_change_rewrites_unchanged_documents_without_reembedding(
         }
         assert untouched == before
     messages = [event.message for event in engine.state.list_events(run.run_id)]
-    assert any("access fields of 1 unchanged documents" in m for m in messages)
+    assert any("access fields of 1 indexed documents" in m for m in messages)
 
 
 def test_a_second_run_with_the_same_rights_writes_nothing(engine: EngineHarness) -> None:
@@ -313,7 +330,7 @@ def test_dry_run_counts_rights_updates_without_writing(engine: EngineHarness) ->
     alice = _rights_job(engine, acl_users=["alice"])
     assert row.rights_sha == access_sha(alice.target.access_payload("a.md"))
     messages = [event.message for event in engine.state.list_events(run.run_id)]
-    assert any("would update the access fields of 1 unchanged documents" in m for m in messages)
+    assert any("would update the access fields of 1 indexed documents" in m for m in messages)
 
     # The real run afterwards still applies the change.
     engine.runner.run_job(changed, "manual_rest")
@@ -341,17 +358,62 @@ def test_rows_from_before_the_upgrade_get_their_rights_once(engine: EngineHarnes
     assert engine.qdrant.set_payload_calls == calls
 
 
-def test_failed_documents_are_left_to_the_normal_retry(engine: EngineHarness) -> None:
+@pytest.mark.parametrize("same_run", [True, False])
+def test_withdrawn_rights_reach_the_points_of_a_version_that_no_longer_extracts(
+    engine: EngineHarness, same_run: bool
+) -> None:
+    # The last good version stays searchable when a new one fails. Its rights must
+    # follow jobs.yaml, whether they change in the failing run or in a later one.
+    content = {"X-TIKA:content": "x" * 200, "xmpTPg:NPages": "1"}
+    engine.tika.set_response("x.pdf", [{**content, "Content-Type": "application/pdf"}])
+    path = engine.docs_dir / "x.pdf"
+    path.write_bytes(b"%PDF-good")
+    wide, narrow = (_rights_job(engine, acl_users=[name]) for name in ("alice", "bob"))
+    engine.runner.run_job(wide, "manual_rest")
+    assert [p["acl_users"] for p in engine.payloads()] == [["alice"]]
+
+    path.write_bytes(b"%PDF-broken now")
     engine.tika.status_queue = [422]
-    (engine.docs_dir / "x.pdf").write_bytes(b"%PDF-broken")
-    engine.runner.run_job(_rights_job(engine, acl_users=["alice"]), "manual_rest")
+    engine.runner.run_job(narrow if same_run else wide, "manual_rest")
     row = engine.state.get_document("job-a", "local://docs/x.pdf")
     assert row is not None and row.status == "failed_extract"
-    calls_before = engine.qdrant.set_payload_calls
+    if not same_run:
+        engine.runner.run_job(narrow, "manual_rest")
 
-    engine.runner.run_job(_rights_job(engine, acl_users=["bob"]), "manual_rest")
+    assert [p["acl_users"] for p in engine.payloads()] == [["bob"]]
+    calls = engine.qdrant.set_payload_calls
+    engine.runner.run_job(narrow, "manual_rest")
+    assert engine.qdrant.set_payload_calls == calls  # written once
 
-    assert engine.qdrant.set_payload_calls == calls_before
+
+def test_withdrawn_rights_reach_a_file_that_grew_too_large(engine: EngineHarness) -> None:
+    path = engine.write_doc("a.md", "# A\n\nAlpha.")
+    engine.runner.run_job(_rights_job(engine, acl_users=["alice"]), "manual_rest")
+    path.write_text("# A\n\n" + "Alpha. " * 200, encoding="utf-8")
+    narrow = engine.local_job(
+        mode="upsert",
+        filters={"max_file_bytes": 100},
+        target={"collection": "col-a", "acl_users": ["bob"]},
+    )
+    engine.runner.run_job(narrow, "manual_rest")
+
+    row = engine.state.get_document("job-a", "local://docs/a.md")
+    assert row is not None and row.status == "skipped_too_large"
+    assert [p["acl_users"] for p in engine.payloads()] == [["bob"]]
+
+
+def test_a_rule_without_any_file_is_reported(engine: EngineHarness) -> None:
+    engine.write_doc("management/a.md", "# A\n\nAlpha.")
+    job = _rights_job(
+        engine,
+        acl_groups=["/team"],
+        acl_rules=[{"prefix": "Management", "groups": ["/gf"]}, {"prefix": "management"}],
+    )
+    run = engine.runner.run_job(job, "manual_rest")
+
+    warnings = [e.message for e in engine.state.list_events(run.run_id) if e.level == "warning"]
+    assert [m for m in warnings if "acl_rules" in m and "'Management'" in m]
+    assert not [m for m in warnings if "'management'" in m]
 
 
 # ── writer ───────────────────────────────────────────────────────────────────

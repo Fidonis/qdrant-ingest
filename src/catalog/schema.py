@@ -6,6 +6,7 @@ silently ignored setting.
 """
 
 import re
+import unicodedata
 from typing import Annotated, ClassVar, Literal
 
 from pydantic import (
@@ -13,6 +14,7 @@ from pydantic import (
     ConfigDict,
     Field,
     JsonValue,
+    StringConstraints,
     field_validator,
     model_validator,
 )
@@ -178,17 +180,22 @@ class FiltersConfig(_StrictModel):
     max_file_bytes: int | None = Field(default=None, ge=1)
 
 
+# A person or group as the consumer compares it: exactly, so stray blanks would
+# silently match nobody.
+AclName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+
 class AclRule(_StrictModel):
     """Who may read the files below one folder of the source."""
 
     prefix: str = Field(min_length=1)
-    users: list[str] = Field(default_factory=list)
-    groups: list[str] = Field(default_factory=list)
+    users: list[AclName] = Field(default_factory=list)
+    groups: list[AclName] = Field(default_factory=list)
 
     @field_validator("prefix")
     @classmethod
     def _normalized_prefix(cls, value: str) -> str:
-        prefix = value.strip("/")
+        prefix = unicodedata.normalize("NFC", value.strip("/"))
         if not prefix:
             raise ValueError("prefix must name a folder or file below the source root")
         if any(part in ("", ".", "..") for part in prefix.split("/")):
@@ -196,8 +203,13 @@ class AclRule(_StrictModel):
         return prefix
 
     def matches(self, rel_path: str) -> bool:
-        """True for the path itself and everything below it, by whole segments."""
-        return rel_path == self.prefix or rel_path.startswith(self.prefix + "/")
+        """True for the path itself and everything below it, by whole segments.
+
+        Compared in composed form (NFC): some systems store an umlaut as letter
+        plus accent, and the rule for such a folder must still apply.
+        """
+        path = unicodedata.normalize("NFC", rel_path)
+        return path == self.prefix or path.startswith(self.prefix + "/")
 
 
 class TargetConfig(_StrictModel):
@@ -208,8 +220,8 @@ class TargetConfig(_StrictModel):
     acl_tags: list[str] = Field(default_factory=list)
     # Persons and groups that may read every file of the job, unless a rule in
     # acl_rules names the file's folder.
-    acl_users: list[str] = Field(default_factory=list)
-    acl_groups: list[str] = Field(default_factory=list)
+    acl_users: list[AclName] = Field(default_factory=list)
+    acl_groups: list[AclName] = Field(default_factory=list)
     acl_rules: list[AclRule] = Field(default_factory=list)
     extra_payload: dict[str, JsonValue] = Field(default_factory=dict)
 

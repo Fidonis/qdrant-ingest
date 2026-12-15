@@ -212,6 +212,8 @@ class JobRunner:
         )
         files = scan_tree(scan_root, job.filters)
         run.files_seen = len(files)
+        if files and delete_vanished:  # a batch caller feeds only part of the tree
+            self._warn_unused_rules(job, run, files)
         progress.phase("embedding")
 
         params_sha = job_params_sha(job, settings)
@@ -258,7 +260,7 @@ class JobRunner:
             self._state.add_event(
                 run.run_id,
                 "info",
-                f"{verb} the access fields of {access_updates} unchanged documents "
+                f"{verb} the access fields of {access_updates} indexed documents "
                 "without re-embedding",
             )
         if not dry_run and (mode == "full" or (mode == "upsert" and delete_vanished)):
@@ -276,6 +278,24 @@ class JobRunner:
 
         if not dry_run:
             writer.upsert_meta(collection, model, vector_dim)
+
+    def _warn_unused_rules(
+        self, job: JobConfig, run: RunRow, files: Sequence[ScannedFile]
+    ) -> None:
+        """Report access rules that no scanned file falls under.
+
+        A misspelt prefix leaves its folder with the job-wide rights, which are
+        usually the wider ones, so it must not go unnoticed.
+        """
+        for rule in job.target.acl_rules:
+            if not any(rule.matches(file.rel_path) for file in files):
+                self._state.add_event(
+                    run.run_id,
+                    "warning",
+                    f"acl_rules: no scanned file lies below '{rule.prefix}', so the rule "
+                    "has no effect; prefixes are compared exactly, upper and lower case "
+                    "included",
+                )
 
     def _append_known_sources(
         self, writer: QdrantWriter, job: JobConfig, run: RunRow, collection: str
@@ -343,11 +363,24 @@ class JobRunner:
     ) -> set[str]:
         """Returns every source this file accounts for (itself + embedded)."""
         state_row = self._state.get_document(job.id, source)
+        # First, whatever becomes of the file below: a version that fails to
+        # extract or embed, or is skipped now, leaves the points of the last good
+        # version searchable, and those must not keep rights that were withdrawn.
+        if state_row is not None:
+            self._reconcile_access(writer, job, run, state_row, file, source, dry_run=dry_run)
+        written_rights = state_row.rights_sha if state_row is not None else None
 
         if file.size > max_bytes:
             if not dry_run:
                 self._save_row(
-                    job, run, file, source, "skipped_too_large", params_sha, content_sha="-"
+                    job,
+                    run,
+                    file,
+                    source,
+                    "skipped_too_large",
+                    params_sha,
+                    content_sha="-",
+                    rights_sha=written_rights,
                 )
             return {source}
 
@@ -359,7 +392,6 @@ class JobRunner:
             and state_row.mtime_ns == file.mtime_ns
         ):
             run.docs_unchanged += 1
-            self._reconcile_access(writer, job, run, state_row, file, source, dry_run=dry_run)
             return {source} | self._embedded_sources_in_state(job, source)
 
         content_sha = sha256_file(file.abs_path)
@@ -376,7 +408,6 @@ class JobRunner:
                 state_row.mtime_ns = file.mtime_ns
                 self._state.upsert_document(state_row)
             run.docs_unchanged += 1
-            self._reconcile_access(writer, job, run, state_row, file, source, dry_run=dry_run)
             return {source} | self._embedded_sources_in_state(job, source)
 
         try:
@@ -395,6 +426,7 @@ class JobRunner:
                     params_sha,
                     content_sha=content_sha,
                     last_error=str(exc),
+                    rights_sha=written_rights,
                 )
             self._state.add_event(
                 run.run_id, "error", f"extraction failed: {exc}", source=source
@@ -412,6 +444,7 @@ class JobRunner:
                     params_sha,
                     content_sha=content_sha,
                     media_type=processed.media_type,
+                    rights_sha=written_rights,
                 )
             return {source}
 
@@ -435,6 +468,7 @@ class JobRunner:
                     params_sha,
                     content_sha=content_sha,
                     media_type=processed.media_type,
+                    rights_sha=written_rights,
                 )
             return {source}
 
@@ -453,7 +487,6 @@ class JobRunner:
                 state_row.content_sha = content_sha
                 self._state.upsert_document(state_row)
             run.docs_unchanged += 1
-            self._reconcile_access(writer, job, run, state_row, file, source, dry_run=dry_run)
             return {source} | self._embedded_sources_in_state(job, source)
 
         if dry_run:
@@ -509,6 +542,9 @@ class JobRunner:
 
         if len(vectors) != len(chunks):
             run.docs_failed += 1
+            # The points of the last good version stay, with the rights last
+            # written for them.
+            previous = self._state.get_document(job.id, source)
             self._save_row(
                 job,
                 run,
@@ -520,6 +556,7 @@ class JobRunner:
                 text_sha=text_sha,
                 media_type=processed.media_type,
                 last_error=f"{len(chunks)} chunks but {len(vectors)} vectors",
+                rights_sha=previous.rights_sha if previous is not None else None,
             )
             return False
 
@@ -593,20 +630,22 @@ class JobRunner:
         *,
         dry_run: bool,
     ) -> None:
-        """Bring the access fields of an unchanged document up to date.
+        """Bring the access fields of a known document up to date.
 
         A change of acl_tags, acl_users, acl_groups or acl_rules in jobs.yaml
-        does not change a file, so the change detection above would keep the
-        old rights forever. The fields are rewritten in place instead, for the
+        does not change a file, so the change detection would keep the old
+        rights forever. The fields are rewritten in place instead, for the
         document and its embedded documents, without extraction or embedding.
+
+        A row that is not indexed is reconciled as well: it may have points of
+        an earlier version. Without any, the write matches nothing.
         """
-        if state_row.status != "indexed":
-            return
         access = job.target.access_payload(file.rel_path)
         sha = access_sha(access)
         if state_row.rights_sha == sha:
             return
-        self._access_updates[run.run_id] = self._access_updates.get(run.run_id, 0) + 1
+        if state_row.status == "indexed" or state_row.rights_sha is not None:
+            self._access_updates[run.run_id] = self._access_updates.get(run.run_id, 0) + 1
         if dry_run:
             return
         sources = [source, *sorted(self._embedded_sources_in_state(job, source))]
