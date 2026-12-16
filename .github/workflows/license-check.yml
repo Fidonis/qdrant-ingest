@@ -116,7 +116,9 @@ jobs:
 
           Beyond the Python dependencies listed below, the container image
           bundles the statically linked [rclone](https://rclone.org/) binary
-          (MIT License), and the service talks to an
+          (MIT License), built from the source of v1.76.1 with newer
+          `golang.org/x` modules (`docker/rclone-x-net.patch`); its license text is
+          in the image at `/usr/share/licenses/rclone/COPYING`. The service talks to an
           [Apache Tika](https://tika.apache.org/) server (Apache License 2.0)
           that runs as a separate container image and is not vendored here.
 

@@ -87,6 +87,44 @@ RUN cat tailwind.brand.css tailwind.app.css > tailwind.input.css \
         -o /static/app.css \
         --minify
 
+# ---- rclone: build the pinned release from source ----
+#
+# The published rclone 1.76.1 is linked with golang.org/x/net v0.62.0
+# (CVE-2026-97044, CVE-2026-97047). The patch raises that module to v0.64.0 in
+# go.mod and go.sum, together with the golang.org/x modules it requires; the
+# source itself is not changed. Copy the published binary again
+# (`COPY --from=rclone/rclone:<version>`) once an rclone release is built with
+# golang.org/x/net v0.64.0 or later.
+#
+# The binary is cross-compiled on the build platform. The build is
+# reproducible: the same pins give the same file.
+FROM --platform=$BUILDPLATFORM golang:1.27.5-trixie@sha256:0927a69e8e51ee2a7c8a9eebd81faf0dc9b363f3192a7e84f8c9b41635565f3c AS rclone
+
+ARG RCLONE_VERSION=v1.76.1
+ARG RCLONE_COMMIT=90b51bb9bccc1df9ab0edb9524b30345315ab00b
+
+WORKDIR /src
+
+# The build stops when the tag does not name the pinned commit.
+RUN git init -q \
+    && git fetch -q --depth 1 https://github.com/rclone/rclone.git \
+        "refs/tags/${RCLONE_VERSION}:refs/tags/${RCLONE_VERSION}" \
+    && test "$(git rev-parse "${RCLONE_VERSION}^{commit}")" = "${RCLONE_COMMIT}" \
+    && git -c advice.detachedHead=false checkout -q "${RCLONE_COMMIT}"
+
+COPY docker/rclone-x-net.patch /tmp/rclone-x-net.patch
+
+# go.sum pins every module; -mod=readonly refuses any other version.
+RUN git apply /tmp/rclone-x-net.patch \
+    && go mod download \
+    && go mod verify
+
+ARG TARGETOS TARGETARCH
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
+    go build -mod=readonly -trimpath \
+        -ldflags "-s -X github.com/rclone/rclone/fs.Version=${RCLONE_VERSION}-papaia" \
+        -o /out/rclone .
+
 # ---- runtime: minimal image with the venv, rclone, and the application ----
 FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS runtime
 
@@ -99,7 +137,8 @@ ENV PYTHONUNBUFFERED=1 \
 # rclone runs as a subprocess at the start of each ingestion run, inside the
 # run's causal chain. Copying the pinned static binary keeps source
 # synchronisation reproducible with the image itself.
-COPY --from=rclone/rclone:1.76.0 /usr/local/bin/rclone /usr/local/bin/rclone
+COPY --from=rclone /out/rclone /usr/local/bin/rclone
+COPY --from=rclone /src/COPYING /usr/share/licenses/rclone/COPYING
 
 # Debian security fixes the base image does not carry yet, each raised to
 # exactly the fixed version (nothing else is upgraded):
@@ -109,8 +148,8 @@ COPY --from=rclone/rclone:1.76.0 /usr/local/bin/rclone /usr/local/bin/rclone
 #   openssl-provider-legacy  3.5.10-1~deb13u1      CVE-2026-107494, CVE-2026-124709 (DSA-6682-1)
 #   libc6                    2.41-12+deb13u6       CVE-2026-136270 and seven lower glibc CVEs
 #   libc-bin                 2.41-12+deb13u6       CVE-2026-136270 and seven lower glibc CVEs
-#   login.defs               1:4.17.4-2+deb13u1    CVE-2026-135901
-#   passwd                   1:4.17.4-2+deb13u1    CVE-2026-135901
+#   login.defs               1:4.17.5-0+deb13u1    CVE-2026-135901, CVE-2026-150246 (DSA-6714-1)
+#   passwd                   1:4.17.5-0+deb13u1    CVE-2026-135901, CVE-2026-150246 (DSA-6714-1)
 # Drop a line once the python:3.12-slim base ships the version itself.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends --only-upgrade \
@@ -120,8 +159,8 @@ RUN apt-get update \
         openssl-provider-legacy=3.5.10-1~deb13u1 \
         libc6=2.41-12+deb13u6 \
         libc-bin=2.41-12+deb13u6 \
-        login.defs=1:4.17.4-2+deb13u1 \
-        passwd=1:4.17.4-2+deb13u1 \
+        login.defs=1:4.17.5-0+deb13u1 \
+        passwd=1:4.17.5-0+deb13u1 \
     && rm -rf /var/lib/apt/lists/*
 
 # The ingester needs no root capabilities; run it as an unprivileged user.
