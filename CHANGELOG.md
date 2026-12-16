@@ -12,6 +12,30 @@ based on merged pull requests; this file mirrors the published releases.
 
 <!-- Updated automatically by release-drafter as PRs are merged to `main`. -->
 
+## [0.3.4] - 2026-12-16
+
+A security release of the 0.3 line. It carries no feature of 1.x; the
+configuration, the job catalog and the state database are unchanged.
+
+### Security
+- The image raises `login.defs` and `passwd` to exactly 1:4.17.5-0+deb13u1
+  (CVE-2026-150246, HIGH; DSA-6714-1). Debian replaced the version pinned
+  before in its archive, so 0.3.3 can no longer be built from its source.
+- The image builds its `rclone` binary from the source of rclone v1.76.1 with
+  Go 1.27.5 and `golang.org/x/net` v0.64.0 (CVE-2026-97044, CVE-2026-97047,
+  CVE-2026-97048, CVE-2026-97049 and CVE-2026-97053, HIGH). 0.3.3 carries the
+  published rclone 1.76.0, and the published 1.76.1 still has
+  `golang.org/x/net` v0.62.0. Only the `golang.org/x` modules move, the source
+  of rclone is unchanged, and `rclone version` reports `v1.76.1-papaia`. The
+  license text is in the image at `/usr/share/licenses/rclone/COPYING`.
+  The build goes away, and the image copies the published binary again, once
+  an rclone release is built with `golang.org/x/net` v0.64.0 or later.
+  Listing and copying were tested with this build against test servers for S3,
+  WebDAV, SFTP, SMB, FTP, HTTP and Azure Blob. Google Drive was not tested, as
+  that needs a real account. The image of 0.3.3 stays available for a way back.
+- Nothing else changes: the base digests, the Python dependencies and the
+  other package upgrades stay as in 0.3.3.
+
 ## [0.3.3] - 2026-12-12
 
 A security release of the 0.3 line. It carries no feature of 1.x; the
@@ -197,7 +221,8 @@ First release.
 - Signed multi-arch images published to GHCR on release, and MCP registry
   publication under `de.fidonis/qdrant-ingest`
 
-[Unreleased]: https://github.com/Fidonis/qdrant-ingest/compare/v0.3.3...main
+[Unreleased]: https://github.com/Fidonis/qdrant-ingest/compare/v0.3.4...main
+[0.3.4]: https://github.com/Fidonis/qdrant-ingest/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/Fidonis/qdrant-ingest/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/Fidonis/qdrant-ingest/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/Fidonis/qdrant-ingest/compare/v0.3.0...v0.3.1
