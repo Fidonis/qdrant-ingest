@@ -137,7 +137,40 @@ a release forces a clean re-embedding on the next run.
 | **A stored secret cannot be decrypted** | the jobs that reference it are not valid (`the stored secret 'X' cannot be decrypted`), `/health` is `degraded` and names `secrets.yaml`. Usually `QI_CONNECTIONS_SECRET` changed; store the secret again |
 | **`jobs.yaml` edited badly** | the previous registry keeps serving; errors under `GET /v1/config` and `/health.config_error` |
 | **Job renamed** | its old points become orphans, are detected at reload, listed under `GET /v1/orphans`, and cleaned with `DELETE /v1/orphans/{job_id}?confirm=true` |
+| **Microsoft Graph refuses or is unreachable** | the sync fails like an rclone sync: `status=failed`, the reason in `sync_stderr_tail` (never a credential), **nothing is deleted** |
+| **Delta link expired (HTTP 410)** | the drive is listed in full; unchanged files are not downloaded again |
 | **Qdrant unreachable at startup** | the API stays up in `degraded` state so operators can read configuration and history; jobs fail with a clear message rather than crash-looping |
+
+## Microsoft 365 sources
+
+The `sharepoint` and `onedrive` sources (see
+[jobs-yaml.md](jobs-yaml.md#sharepoint-and-onedrive)) keep their position —
+the delta link and the drive item tree — in
+`<state_dir>/<type>-<job id>.json`, next to the state database. Deleting that
+file makes the next run read the source in full; nothing is embedded again
+for files whose content did not change. If the cache directory is lost, the
+next run notices and reads everything again as well.
+
+### App registration in Entra ID
+
+1. Register an application (single tenant) and upload the certificate's public
+   part under *Certificates & secrets*. Do not create a client secret; the
+   ingester signs its token requests with the private key.
+2. Grant **application** permissions on Microsoft Graph and give admin
+   consent. The API reference lists `Files.Read.All` as the least privileged
+   application permission for everything the source calls (drive delta,
+   content download, item permissions); `Sites.Read.All` works as well.
+   Resolving a site by its path (`site:`) also needs `Sites.Read.All`; with
+   `drive_id` it does not.
+   - `Sites.Selected` (read access to chosen sites only) is not listed for
+     these calls in the API reference; test it before relying on it.
+   - `rights.track_sharing_changes: true` is documented to need
+     `Sites.FullControl.All`. Without it, permission changes are picked up by
+     `rights.refresh_hours`.
+3. Store the private key and the certificate as one PEM secret and reference
+   it as `certificate`.
+
+No write permission is needed or used.
 
 ## Renamed jobs and orphans
 
@@ -208,7 +241,8 @@ container is never restart-looped by its own healthcheck. Read the body:
   "config_error": "jobs_file: jobs.yaml not found",
   "deps": {"qdrant": true, "embeddings": true, "tika": false},
   "deps_checked_at": "2026-08-14T10:58:23.112000+00:00",
-  "features": ["run_progress", "documents", "validate", "delete_runs", "secret_store"]
+  "features": ["run_progress", "documents", "validate", "delete_runs", "graph_sources",
+               "secret_store"]
 }
 ```
 

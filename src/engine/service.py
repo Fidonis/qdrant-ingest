@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from catalog import LoadResult, load_catalog, load_catalog_bytes
-from catalog.schema import JobConfig, LocalSource
+from catalog.schema import FiltersConfig, JobConfig, LocalSource
 from catalog.secret_store import SecretStore
 from config import APP_VERSION, Settings
 from connections.registry import ConnectionRegistry, UnknownConnectionError
@@ -23,6 +23,7 @@ from engine.locks import LockingRunner, RunRejectedError
 from engine.runner import FullScope, Mode
 from scheduler import IngestScheduler, jobs_to_run_on_startup
 from sources import scan_tree
+from sources.native import is_native, load_items
 from state import RunRow, StateStore, instant_iso, now_iso, parse_instant
 from state.models import DOCUMENT_STATUSES, RunTrigger
 from store import QdrantWriter
@@ -34,7 +35,13 @@ DepProbe = Callable[[], bool]
 # What this build can do beyond the original REST surface, announced in /health so a
 # client (the management panel) can adapt to an older ingester without comparing version
 # numbers. Each entry is added together with the feature it names.
-FEATURES: tuple[str, ...] = ("run_progress", "documents", "validate", "delete_runs")
+FEATURES: tuple[str, ...] = (
+    "run_progress",
+    "documents",
+    "validate",
+    "delete_runs",
+    "graph_sources",
+)
 
 DOCUMENT_ORDERS = ("path", "recent")
 
@@ -655,6 +662,23 @@ class JobEngine:
             if isinstance(job.source, LocalSource)
             else Path(self._settings.cache_dir) / job.source.label
         )
+        if is_native(job.source):
+            # Cached by id and filtered while syncing; show the real path too.
+            items = load_items(job, self._settings)
+            files = scan_tree(scan_root, FiltersConfig())
+            return [
+                {
+                    "rel_path": file.rel_path,
+                    "source": job.source_uri(file.rel_path),
+                    "size": file.size,
+                    **(
+                        {"item_path": items.fields[file.rel_path]["item_path"]}
+                        if "item_path" in items.fields.get(file.rel_path, {})
+                        else {}
+                    ),
+                }
+                for file in files[:limit]
+            ]
         files = scan_tree(scan_root, job.filters)
         return [
             {

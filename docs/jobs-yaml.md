@@ -181,8 +181,10 @@ then still carry them; one `full` run drops them.
 
 ## Source types
 
-`local` is scanned in place; every other type is an rclone backend, which
-makes a new source a configuration question rather than a code change.
+`local` is scanned in place. `sharepoint` and `onedrive` are read through
+Microsoft Graph (see below). Every other type is an rclone
+backend, which makes a new source a configuration question rather than a code
+change.
 
 | Type | Required | Secret fields |
 |---|---|---|
@@ -195,9 +197,93 @@ makes a new source a configuration question rather than a code change.
 | `gdrive` | — | `service_account_json`, `token` |
 | `azureblob` | `account`, `container` | `key`, `sas_url` |
 | `http` | `url` | — |
+| `sharepoint` | `tenant_id`, `client_id`, `certificate`, `site` or `drive_id` | `certificate` |
+| `onedrive` | `tenant_id`, `client_id`, `certificate`, `user` | `certificate` |
 
-Every source takes a `label` (the authority in the `source` URI) and
-optional `rclone_flags`.
+Every source takes a `label` (the authority in the `source` URI). rclone
+sources also take optional `rclone_flags`.
+
+### SharePoint and OneDrive
+
+```yaml
+- id: team-docs
+  source:
+    type: sharepoint
+    label: team-docs
+    tenant_id: 00000000-0000-0000-0000-000000000000
+    client_id: 11111111-1111-1111-1111-111111111111
+    certificate: ${env:QI_SECRET_M365_CERT}   # PEM: private key + certificate
+    site: contoso.sharepoint.com:/sites/Team
+    library: Documents        # empty: the site's default library
+    folder: Projects          # optional, below the library root
+    rights:                   # optional, see below
+      provider: graph
+      group_map:
+        6f1c2a1e-0000-4000-8000-000000000001: /team      # Entra group object id
+        "sharepoint:Team Owners": /team-owners           # SharePoint group by name
+  filters:
+    include: ["**/*.pdf", "**/*.docx"]
+  target: {collection: m365, connection: primary}
+  mode: upsert
+```
+
+| Field | Default | Meaning |
+|---|---|---|
+| `tenant_id`, `client_id` | — | the app registration in Entra ID |
+| `certificate` | — | secret reference to one PEM text holding the unencrypted private key (RSA) and the certificate registered for the app |
+| `site` | — | `sharepoint` only: `<host>:/sites/<name>` or a site id |
+| `library` | site default | `sharepoint` only: name of the document library |
+| `drive_id` | — | `sharepoint` only: the drive id instead of `site` and `library` |
+| `user` | — | `onedrive` only: user principal name or object id of the drive's owner |
+| `folder` | whole drive | a folder below the drive root |
+| `rights` | — | derive the access fields from the item permissions |
+| `graph_url`, `login_url` | global cloud | other Microsoft clouds; https only |
+| `timeout_seconds` | `60` | per request |
+
+The source is read-only: the ingester sends only GET requests to Microsoft
+Graph (plus the token request), authenticated with the certificate. Each run
+continues the drive's delta query, so only changed files are downloaded.
+
+Files are cached and identified by their drive item id: `source` looks like
+`sharepoint://team-docs/01ABCDEF.docx`. A renamed or moved file keeps its
+`source` and its points and is not embedded again; a file is downloaded and
+embedded again only when its content changes. The payload carries the current
+name and path in `item_name` and `item_path` and the browser link in
+`web_url`; they are rewritten in place after a rename or move. `title` (when
+the document has none of its own) and `file_name` are set when a document is
+indexed.
+
+`filters` and `folder` apply to the real paths in the library, not to the ids.
+`acl_rules` are not available for these sources.
+
+#### Rights from Microsoft 365
+
+With `rights.provider: graph` the permissions of every file are read and turned
+into `acl_users` and `acl_groups`, inherited permissions included:
+
+| Permission | Becomes |
+|---|---|
+| a person | `acl_users`: the e-mail address (user principal name) in lower case |
+| an Entra group | the `group_map` entry for its object id |
+| a SharePoint group (Owners, Members, Visitors, …) | the `group_map` entry for `sharepoint:<name>` |
+| a sharing link for specific people | those people and groups |
+| an anonymous or organisation-wide link, "everyone" | nothing, reported as a run warning |
+
+The mapping fails closed: a file that a group missing from `group_map` may read
+is readable by nobody, and the run reports the group to map. A file whose
+permissions could not be read fails the run instead of falling back to wider
+rights. The identity provider must know persons by the same e-mail address.
+
+The permissions of files the delta query reports as changed are read again
+at the next run, and `rights.refresh_hours` (default 24) reads every file's
+permissions again in any case. A permission change alone does not change a
+file, so without further setup it is applied within `refresh_hours`. With
+`rights.track_sharing_changes: true` the delta query reports sharing changes
+too (a folder's change reaches the files below it) and they are applied at the
+next run; Microsoft documents that this needs the application permission
+`Sites.FullControl.All`, which is why it is off by default. Changed rights are rewritten in place, without re-embedding. A job
+with a rights provider needs `mode: upsert` or `full` and sets neither
+`acl_users`, `acl_groups` nor `acl_rules`; `acl_tags` are written as usual.
 
 ## Filters
 

@@ -156,8 +156,8 @@ def build_remote_config(
         lines.append("type = http")
         lines.append(f"url = {source.url}")
         remote_path = ""
-    else:  # LocalSource — scanned directly, never synced
-        raise ValueError("local sources have no rclone remote")
+    else:  # local and the native sources (sources.native) are never synced by rclone
+        raise ValueError(f"{source.type} sources have no rclone remote")
 
     return "\n".join(lines) + "\n", f"{label}:{remote_path}"
 
@@ -262,6 +262,11 @@ def sync_job(
         return SyncResult(ok=True, returncode=0, stderr_tail="", duration_seconds=0.0, skipped=True)
 
     env: Mapping[str, str] = os.environ if environ is None else environ
+    # Sources read through their own API (Microsoft Graph) need no rclone.
+    from sources.native import is_native, sync_native  # local: native imports SyncResult
+
+    if is_native(job.source):
+        return sync_native(job, settings, env)
     if obscure is None:
 
         def obscure(value: str) -> str:
