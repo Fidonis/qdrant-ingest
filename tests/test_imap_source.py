@@ -207,7 +207,8 @@ def test_sender_and_date_come_from_the_headers() -> None:
 def test_a_folder_is_indexed_with_attachments_sender_and_date(
     wired: EngineHarness, mailbox: FakeMailbox
 ) -> None:
-    run = wired.runner.run_job(_job(expand_embedded=True), "manual_rest")
+    job = _job(expand_embedded=True, document_metadata=["author"])
+    run = wired.runner.run_job(job, "manual_rest")
     assert run.status == "success", run.error
     assert mailbox.logins == [("archive@example.org", "s3cret")]
     assert mailbox.logged_out == 1
@@ -222,6 +223,37 @@ def test_a_folder_is_indexed_with_attachments_sender_and_date(
     # The attachment belongs to the mail and carries its sender and date.
     attachment = next(p for p in wired.payloads() if p["source"].endswith("!offer.pdf"))
     assert attachment["document_author"] == offer["document_author"]
+
+
+def test_without_the_option_no_sender_is_stored(
+    wired: EngineHarness, mailbox: FakeMailbox
+) -> None:
+    run = wired.runner.run_job(_job(expand_embedded=True), "manual_rest")
+    assert run.status == "success", run.error
+    payloads = wired.payloads()
+    assert payloads
+    assert all("document_author" not in payload for payload in payloads)
+    assert all(
+        "anna@example.org" not in str(value)
+        for payload in payloads
+        for key, value in payload.items()
+        if key != "text"
+    )
+    assert _containers(wired)["INBOX/7-1.eml"]["document_date"] == "2026-12-01T09:15:00Z"
+
+    # Asking for it later adds the sender in place, without embedding again.
+    embedded = len(wired.embeddings.texts_embedded)
+    run = wired.runner.run_job(
+        _job(expand_embedded=True, document_metadata=["author"]), "manual_rest"
+    )
+    assert run.status == "success", run.error
+    assert len(wired.embeddings.texts_embedded) == embedded
+    assert len(mailbox.fetched) == 2
+    assert _containers(wired)["INBOX/7-1.eml"]["document_author"].startswith("Anna Example")
+
+    # And switching it off removes it again.
+    assert wired.runner.run_job(_job(expand_embedded=True), "manual_rest").status == "success"
+    assert all("document_author" not in payload for payload in wired.payloads())
 
 
 def test_a_second_run_fetches_only_new_mails(

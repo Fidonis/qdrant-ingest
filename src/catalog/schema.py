@@ -458,6 +458,10 @@ class EmbeddingConfig(_StrictModel):
     batch_size: int | None = Field(default=None, ge=1)
 
 
+# Payload fields written for documents when document_metadata names them.
+METADATA_PAYLOAD_KEYS: dict[str, str] = {"date": "document_date", "author": "document_author"}
+
+
 class SafetyConfig(_StrictModel):
     max_delete_ratio: float = Field(default=0.25, ge=0.0, le=1.0)
     empty_source_guard: bool = True
@@ -480,6 +484,16 @@ class JobConfig(_StrictModel):
     mcp_allow_full: bool = False
     expand_embedded: bool = False
     source_template: str = "{scheme}://{label}/{rel_path}"
+    # Document properties written as filterable payload fields: `date` becomes
+    # document_date, `author` document_author (the sender of a mail).
+    document_metadata: list[Literal["date", "author"]] = Field(default_factory=list)
+
+    @field_validator("document_metadata")
+    @classmethod
+    def _unique_metadata(cls, value: list[str]) -> list[str]:
+        if len(set(value)) != len(value):
+            raise ValueError("document_metadata names a field twice")
+        return value
 
     @model_validator(mode="after")
     def _native_source_rules(self) -> "JobConfig":

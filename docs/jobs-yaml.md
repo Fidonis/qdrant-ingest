@@ -323,9 +323,12 @@ the server are deleted from the index. When the server changes a folder's
 UIDVALIDITY, the folder is read again in full.
 
 Every mail carries `document_date` (the `Date:` header, else the date the
-server received it; RFC 3339 in UTC), `document_author` (the `From:` header)
-and `mail_folder`, its attachments too. The sender is personal data; restrict
-the collection accordingly. `filters` other than `max_file_bytes` and
+server received it; RFC 3339 in UTC) and `mail_folder`, its attachments too.
+The sender is personal data and is written only on request:
+`document_metadata: [author]` adds `document_author` (the `From:` header),
+the same opt-in as for other documents. Switching it on or off rewrites the
+field in place without fetching or embedding again. Recipients are never
+written to the payload. `filters` other than `max_file_bytes` and
 `acl_rules` are not available for this source.
 
 ## Filters

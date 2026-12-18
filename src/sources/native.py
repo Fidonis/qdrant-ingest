@@ -219,7 +219,7 @@ def load_items(job: JobConfig, settings: Settings) -> NativeItems:
     if isinstance(source, ImapSource):
         from sources.imap import imap_items
 
-        return imap_items(manifest)
+        return imap_items(manifest, job.document_metadata)
     return NativeItems()
 
 

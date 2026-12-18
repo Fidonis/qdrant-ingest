@@ -19,9 +19,10 @@ Incremental by UID and UIDVALIDITY
     UID of the folder; it is then read again in full.
 
 The cached ``.eml`` goes through the normal extraction, so attachments become
-their own documents with ``expand_embedded``. The sender and the date come from
-the message headers and are written as ``document_author`` and
-``document_date``, in the form ``document_metadata`` uses for other documents.
+their own documents with ``expand_embedded``. The date comes from the message
+headers and is written as ``document_date``; the sender is written as
+``document_author`` only when the job sets ``document_metadata: [author]``, in
+the form that option uses for other documents. Recipients are never written.
 """
 
 import base64
@@ -363,12 +364,20 @@ def _sync(
     return warnings
 
 
-def imap_items(manifest: Mapping[str, Any]) -> NativeItems:
-    """Sender, date and folder of every cached mail."""
+def imap_items(manifest: Mapping[str, Any], metadata: Sequence[str] = ()) -> NativeItems:
+    """Date, folder and, when the job asks for ``author``, sender of every cached mail.
+
+    The sender is personal data: like ``document_metadata`` for other
+    documents, it reaches the payload only on request. Switching it on or off
+    rewrites the field in place, without fetching or embedding again.
+    """
     result = NativeItems()
+    keys = [key for key in ImapSource.item_fields if key != "document_author"]
+    if "author" in metadata:
+        keys.append("document_author")
     for entry in (manifest.get("folders") or {}).values():
         for mail in (entry.get("mails") or {}).values():
-            fields = {key: mail[key] for key in ImapSource.item_fields if key in mail}
+            fields = {key: mail[key] for key in keys if key in mail}
             result.fields[str(mail["rel"])] = fields
     return result
 
