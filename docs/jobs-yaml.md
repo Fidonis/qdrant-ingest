@@ -107,12 +107,14 @@ jobs:
 | `full_scope` | `job` | `job` or `collection` (full runs only) |
 | `append_probe` | `auto` | `auto`, `state`, or `qdrant` (append runs only) |
 | `schedule` | `{}` | `cron` *or* `every`, plus timezone and jitter |
-| `chunking` | `{}` | `strategy`, `words`, `overlap` |
+| `chunking` | `{}` | `strategy`, `words`, `overlap`, `table`; see [Tables](#tables) |
 | `embedding` | `{}` | `model`, `batch_size`. `model` comes from here or from `defaults.embedding.model`; there is no environment fallback, and an enabled job that resolves to no model is a load error |
 | `safety` | `{}` | `max_delete_ratio`, `empty_source_guard` |
 | `mcp_allow_full` | `false` | may an assistant trigger a full run for this job |
 | `expand_embedded` | `false` | index mail attachments as separate documents |
 | `source_template` | `{scheme}://{label}/{rel_path}` | shape of the payload `source` |
+| `review` | `off` | `off`, `new` or `flagged`: whether new documents wait for approval before they are indexed; see [curation.md](curation.md) |
+| `document_metadata` | `[]` | `date`, `author`: document properties written as payload fields; see [Document date and author](#document-date-and-author) |
 
 Unknown keys are rejected everywhere, so a typo surfaces as a named error
 instead of a silently ignored setting.
@@ -178,6 +180,73 @@ once in `upsert` or `full` mode to apply it to the rest.
 Releases up to 1.1 kept no record of the access fields they wrote. If
 `acl_tags` were removed from a job before the upgrade, documents indexed until
 then still carry them; one `full` run drops them.
+
+## Tables
+
+Without `chunking.table`, spreadsheets (`.xlsx .xls .ods`) and delimited text
+(`.csv .tsv`) are chunked as fixed groups of `QI_SHEET_ROWS` rows under the
+first line of each block. A list of records answers a question about one record
+better when each record is its own hit and carries the column names:
+
+```yaml
+chunking:
+  table:
+    header: auto        # auto | first_row | none
+    unit: row           # row | group | sheet
+    group_by: Article group   # only with unit: group
+```
+
+| Field | Default | Meaning |
+|---|---|---|
+| `header` | `auto` | `auto` takes the first of the top ten rows that is about as wide as the table, consists of labels rather than numbers and has rows below it. Rows above it (a title, a date) become a caption that every chunk of the sheet repeats. `first_row` always takes the first row, `none` reads the table as data only and names the columns `column 1`, `column 2`, … |
+| `unit` | `row` | `row`: one chunk per data row, written as `column: value` lines. `group`: one chunk per value of the column `group_by`, its rows below the header. `sheet`: one chunk per sheet. A group or sheet longer than `chunking.words` is split, with the header repeated on every piece |
+| `group_by` | — | the header of the key column, compared without regard to case. Required for `unit: group`, refused otherwise. A sheet without that column is chunked as a whole sheet |
+
+CSV files are read as UTF-8; the delimiter is the one of `,` `;` tab `|` that
+splits most lines into the same number of cells, and quoted cells may contain
+delimiters and line breaks. `.tsv` is always split at tabs. Spreadsheets are
+read from the text Tika returns: one block per sheet, the sheet name first.
+
+A row, a group or a sheet is a **chunk of the file's document, not a document
+of its own**. The file keeps one `source`, one state row, one set of access
+fields and one change event; a changed cell re-indexes the file. That keeps
+change detection, deletion and rights exactly as they are for every other
+format. To find the row a hit came from, every table chunk carries filterable
+payload fields (each with a payload index):
+
+| Field | Written for | Meaning |
+|---|---|---|
+| `table_sheet` | every unit, spreadsheets | the sheet name |
+| `table_row` | `unit: row` | 1-based number of the data row within its sheet, header excluded |
+| `table_group` | `unit: group` | the key value; rows with an empty key form the group `(empty)` |
+
+The option applies when `chunking.strategy` is `auto` or `sheet_rows`. Setting
+or changing it re-indexes the job's tables on the next run; a job without it
+keeps its `params_sha`, so an upgrade re-embeds nothing.
+
+## Document date and author
+
+```yaml
+document_metadata: [date, author]
+```
+
+| Name | Payload field | Taken from |
+|---|---|---|
+| `date` | `document_date` | the creation date the file records (`dcterms:created`, `meta:creation-date`, …); for a mail the date it was sent. Written as RFC 3339 in UTC, `2026-03-04T09:15:00Z`, with a datetime payload index for range filters |
+| `author` | `document_author` | for a mail the sender (`Message-From`), otherwise the author (`dc:creator`, `meta:author`, …), whitespace collapsed, at most 200 characters; keyword index |
+
+A property the file does not record is left out, not written empty, so a filter
+never matches a made-up value. The modification time of the file is already in
+every payload as `file_mtime`. Markdown, text and CSV files, which are read
+without Tika, carry no such properties; neither do embedded documents
+(`expand_embedded`).
+
+The author is personal data. It is written only for jobs that ask for it, and a
+consumer that filters on it should be one that may see it.
+
+Setting or changing `document_metadata` re-indexes the job on the next run, like
+a change of `chunking`. While one of the options is on, `extra_payload` may not
+use the field names it writes; without it the names stay free.
 
 ## Source types
 

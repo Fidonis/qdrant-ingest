@@ -68,3 +68,20 @@ def access_sha(access: dict[str, list[str]]) -> str | None:
     if not access:
         return None
     return sha256_bytes(json.dumps(access, sort_keys=True).encode("utf-8"))
+
+
+def with_option_params(params_sha: str, job: JobConfig, *, tables: bool = True) -> str:
+    """``params_sha`` extended by the options that change chunks or payload.
+
+    Unchanged when none is set, so a job without them keeps its hash across an
+    upgrade and nothing is re-embedded. ``tables`` says whether the file is chunked
+    as a table: chunking.table re-indexes tables only, document_metadata every file.
+    """
+    parts: list[str] = []
+    if tables and job.chunking.table is not None:
+        parts.append("table=" + job.chunking.table.model_dump_json())
+    if job.document_metadata:
+        parts.append("metadata=" + ",".join(sorted(job.document_metadata)))
+    if not parts:
+        return params_sha
+    return sha256_bytes("|".join([params_sha, *parts]).encode("utf-8"))

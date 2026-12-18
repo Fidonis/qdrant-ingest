@@ -100,3 +100,17 @@ class Settings(BaseSettings):
     state_dir: str = "/data/state"
     cache_dir: str = "/data/cache"
     local_dir: str = "/data/local"
+
+    # Change events
+    #
+    # Off while events_target_url is empty: no event is recorded at all. The
+    # target gets `/<event type>` appended; events_secret is the signing key in
+    # base64 (at least 32 bytes once decoded). See engine.changes.
+    events_target_url: str = ""
+    events_secret: str = ""
+    # CloudEvents `source`; empty derives it from the target (see engine.changes).
+    events_source: str = ""
+    events_ca_file: str = ""
+    events_timeout: float = 10.0
+    # How long an event that cannot be delivered is retried before it expires.
+    events_max_age: int = 259_200

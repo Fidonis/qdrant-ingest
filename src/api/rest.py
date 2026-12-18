@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, 
 from starlette.routing import Route
 
 from api.auth import check_bearer
+from api.curation import register_curation_routes
 from api.metrics import Metrics
 from api.models import RunRequest, ValidateRequest
 from config import APP_NAME, APP_VERSION, Settings
@@ -233,6 +234,7 @@ def create_app(
                 status_code=409, detail=f"job '{job_id}' is still in the catalog"
             ) from exc
 
+    register_curation_routes(v1, engine)
     app.include_router(v1)
     if mcp_app is not None:
         # An exact route, not a mount. A Mount matches only paths *below* its

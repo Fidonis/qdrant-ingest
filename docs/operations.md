@@ -81,6 +81,19 @@ configuration (the tesseract engine under `engines`, named in
 count towards the extraction parameters, so changing them re-extracts
 documents either way.
 
+### Change events
+
+Off unless `QI_EVENTS_TARGET_URL` is set; see [change-events.md](change-events.md).
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `QI_EVENTS_TARGET_URL` | — | receiver address, `/<event type>` is appended |
+| `QI_EVENTS_SECRET` | — | signing secret, base64, at least 32 bytes decoded |
+| `QI_EVENTS_SOURCE` | derived | CloudEvents `source` |
+| `QI_EVENTS_CA_FILE` | — | CA bundle for an `https` receiver with a private CA |
+| `QI_EVENTS_TIMEOUT` | `10` | seconds per delivery attempt |
+| `QI_EVENTS_MAX_AGE` | `259200` | seconds an undeliverable event is retried before it expires |
+
 ### Security
 
 | Variable | Default | Meaning |
@@ -105,7 +118,7 @@ this bridge", not the open internet.
 | plaintext | `.txt .log .rst .adoc` | direct read | paragraph window |
 | data | `.json .yaml .yml` | direct read, pretty-printed | paragraph window |
 | document | `.pdf .doc .docx .odt .rtf .epub` | Tika `/rmeta/text` | paragraph window |
-| spreadsheet | `.xlsx .xls .ods` / `.csv .tsv` | Tika / direct | row groups with a repeated header |
+| spreadsheet | `.xlsx .xls .ods` / `.csv .tsv` | Tika / direct | row groups with a repeated header; with `chunking.table` one chunk per row, group or sheet ([jobs-yaml.md](jobs-yaml.md#tables)) |
 | presentation | `.pptx .ppt .odp` | Tika | one chunk per slide, deck title prefixed |
 | web | `.html .htm .xml` | Tika | paragraph window |
 | email | `.eml .msg` | Tika | body; attachments with `expand_embedded` |
@@ -240,7 +253,8 @@ degraded on that basis.
    and `current`; `dry_run` marks a dry run.
 4. `GET /v1/jobs/{id}/documents` — what happened to each file the job tracks:
    `indexed`, `skipped_no_text`, `skipped_too_large`, `skipped_unsupported`,
-   `failed_extract` or `failed_embed`, with the last error. `status=` filters,
+   `failed_extract`, `failed_embed` or `pending_review`, with the last error
+   and the quality flag (`quality`, see [curation.md](curation.md)). `status=` filters,
    `q=` searches the path, `run_id=` lists what one run touched (a file the run
    found unchanged is not touched and is not listed).
 5. `POST /v1/config/validate` with `{"raw": "<catalog text>"}` — whether a

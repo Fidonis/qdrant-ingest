@@ -6,12 +6,13 @@ routing key only for unknown extensions (behind QI_TIKA_SNIFF_UNKNOWN).
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from catalog.schema import ChunkingConfig
 from chunk import chunk_markdown, chunk_paragraphs, chunk_slides, chunk_spreadsheet_text
 from chunk.markdown import extract_markdown_title
 from config import Settings
+from extract.metadata import document_properties
 from extract.native import native_media_type, read_data_file, read_text_file
 from extract.tika import EmbeddedDocument, TikaClient
 
@@ -123,6 +124,10 @@ class ProcessedFile:
     media_type: str | None = None
     title: str = ""
     format_class: FormatClass = "unknown"
+    # Document properties (date, author) found in the file's metadata, and payload
+    # fields per chunk (the table position of a row chunk); see engine.runner.
+    document_meta: dict[str, str] = field(default_factory=dict)
+    chunk_payloads: list[dict[str, object]] | None = None
     embedded: list[EmbeddedDocument] = field(default_factory=list)
 
 
@@ -171,6 +176,7 @@ def process_file(
     title: str | None = None
     pages: int | None = None
     embedded: list[EmbeddedDocument] = []
+    metadata: dict[str, Any] = {}
 
     if format_class == "unknown":
         if not settings.tika_sniff_unknown:
@@ -187,6 +193,7 @@ def process_file(
         title = result.title
         pages = result.pages
         embedded = result.embedded
+        metadata = result.metadata
     elif format_class in _NATIVE_CLASSES:
         text = (
             read_data_file(path) if format_class == "data" else read_text_file(path)
@@ -199,6 +206,7 @@ def process_file(
         title = result.title
         pages = result.pages
         embedded = result.embedded
+        metadata = result.metadata
 
     resolved_title = title or extract_markdown_title(text) or Path(rel_path).stem
 
@@ -246,4 +254,5 @@ def process_file(
         title=resolved_title,
         format_class=format_class,
         embedded=embedded,
+        document_meta=document_properties(metadata),
     )

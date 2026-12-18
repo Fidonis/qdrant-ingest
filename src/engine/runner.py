@@ -26,15 +26,27 @@ from catalog.schema import ACCESS_FIELDS, JobConfig, LocalSource
 from chunk import chunk_paragraphs
 from config import Settings
 from embed.client import EmbedderProtocol, EmbeddingUnavailableError
+from engine.changes import ChangeRecorder
 from engine.guards import check_vanished_deletion
-from engine.modes import access_sha, job_params_sha, sha256_file, sha256_text
+from engine.modes import (
+    access_sha,
+    job_params_sha,
+    sha256_file,
+    sha256_text,
+    with_option_params,
+)
+from engine.options import option_payloads
 from engine.progress import DEFAULT_INTERVAL, ProgressFlusher
 from extract import ProcessedFile, TikaClient, TikaError, process_file
+from extract.quality import Quality
+from extract.quality import assess as assess_quality
+from extract.tables import apply_table_options, is_table_file
 from sources import ScannedFile, scan_tree, sync_job
 from sources.rclone import SyncResult
 from state import DocumentRow, RunRow, StateStore, now_iso
 from state.models import RunTrigger
 from store import QdrantWriter, point_id
+from store.indexes import option_index_fields
 
 log = logging.getLogger("engine")
 
@@ -71,6 +83,10 @@ class JobRunner:
         # Documents whose access fields a run rewrote without re-embedding,
         # per run id; reported as one event when the scan ends.
         self._access_updates: dict[str, int] = {}
+        # Documents a run left waiting for review, per run id; reported likewise.
+        self._pending: dict[str, int] = {}
+        # Off unless QI_EVENTS_TARGET_URL is set; then every change is recorded.
+        self.changes = ChangeRecorder(settings, state)
 
     # ── public entry ─────────────────────────────────────────────────────────
 
@@ -134,6 +150,7 @@ class JobRunner:
         run.current = None
         self._state.update_run(run)
         self._state.prune_runs(job.id, self._settings.run_history_limit)
+        self.changes.forget(run.run_id)
         return run
 
     # ── run phases ───────────────────────────────────────────────────────────
@@ -192,6 +209,12 @@ class JobRunner:
         embedder = self._embedder_factory(model)
         vector_dim = embedder.probe_dimension()
         run.embed_calls += 1
+        if job.review != "off" and not dry_run:
+            # Before a full run forgets the state: what was searchable when review
+            # was switched on stays searchable.
+            self._state.approve_indexed(job.id)
+        if not dry_run:
+            self.changes.begin(job, run.run_id, full=mode == "full")
 
         if not dry_run:
             if mode == "full" and scope == "collection":
@@ -216,12 +239,21 @@ class JobRunner:
             self._warn_unused_rules(job, run, files)
         progress.phase("embedding")
 
-        params_sha = job_params_sha(job, settings)
+        if not dry_run:
+            writer.ensure_field_indexes(collection, option_index_fields(job))
+        base_sha = job_params_sha(job, settings)
+        # chunking.table changes the chunks of tables only: other files keep their hash.
+        params_sha = with_option_params(base_sha, job, tables=False)
+        table_params_sha = with_option_params(base_sha, job)
         max_bytes = job.filters.max_file_bytes or settings.max_file_bytes
 
+        skipped_blocked = 0
         known_sources: set[str] = set()
         if mode == "append":
             known_sources = self._append_known_sources(writer, job, run, collection)
+            # A document waiting for review is known but not indexed: append must
+            # still index it once it is approved.
+            known_sources -= self._state.sources_with_status(job.id, "pending_review")
 
         seen: set[str] = set()
         for index, file in enumerate(files):
@@ -237,6 +269,13 @@ class JobRunner:
             progress.tick(file.rel_path)
             source = job.source_uri(file.rel_path)
             seen.add(source)
+            if self._state.is_blocked(job.id, source):
+                # Asked per file, so a block set while the run works takes effect at
+                # once. Counted as seen, so a blocked file is no reason for the guards.
+                skipped_blocked += 1
+                if not dry_run:
+                    self._drop_blocked(writer, job, run, source)
+                continue
             if mode == "append" and source in known_sources:
                 self._count_append_drift(job, run, file, source)
                 continue
@@ -246,7 +285,7 @@ class JobRunner:
                 run,
                 file,
                 source,
-                params_sha,
+                table_params_sha if is_table_file(file.rel_path) else params_sha,
                 max_bytes,
                 model,
                 vector_dim,
@@ -254,6 +293,7 @@ class JobRunner:
             )
 
         run.files_done = len(files)
+        self._report_curation(run, skipped_blocked, dry_run=dry_run)
         access_updates = self._access_updates.pop(run.run_id, 0)
         if access_updates:
             verb = "would update" if dry_run else "updated"
@@ -275,9 +315,66 @@ class JobRunner:
         if mode == "full" and not dry_run:
             sweep_job = None if scope == "collection" else job.id
             writer.sweep_stale(collection, run.run_id, sweep_job)
+            self.changes.swept(job, run.run_id)
 
         if not dry_run:
             writer.upsert_meta(collection, model, vector_dim)
+
+    def _waits_for_review(
+        self, job: JobConfig, state_row: DocumentRow | None, source: str, quality: Quality
+    ) -> bool:
+        """Whether a document must wait for approval instead of being indexed.
+
+        Only a document that was never indexed waits: a new version of an indexed
+        one replaces it as before. ``approve_indexed`` approves the indexed ones at
+        the start of the run, so a full run that forgot them does not hold them back.
+        """
+        if job.review == "off" or (job.review == "flagged" and not quality.flags):
+            return False
+        if state_row is not None and state_row.status == "indexed":
+            return False
+        return not self._state.is_approved(job.id, source)
+
+    def _released(self, job: JobConfig, source: str) -> bool:
+        """Whether a document waiting for review may now be indexed: it was approved,
+        or the job no longer holds such a document back."""
+        if job.review == "off" or self._state.is_approved(job.id, source):
+            return True
+        if job.review == "flagged":
+            return source not in self._state.quality_of(job.id, [source])
+        return False
+
+    def _drop_blocked(
+        self, writer: QdrantWriter, job: JobConfig, run: RunRow, source: str
+    ) -> None:
+        """Remove what a run indexed of a document while it was being blocked.
+
+        Blocking deletes the points at once, but a run that was embedding the file
+        at that moment writes them again; without this they would stay for good.
+        """
+        if self._state.get_document(job.id, source) is None:
+            return
+        tracked = sorted(
+            each
+            for each in self._state.list_sources(job.id)
+            if each == source or each.startswith(source + "!")
+        )
+        for each in tracked:
+            writer.delete_by_source(job.target.collection, job.id, each)
+            self._state.delete_document(job.id, each)
+            self.changes.removed(job, run.run_id, each)
+
+    def _report_curation(self, run: RunRow, skipped_blocked: int, *, dry_run: bool) -> None:
+        pending = self._pending.pop(run.run_id, 0)
+        if pending:
+            verb = "would wait" if dry_run else "wait"
+            self._state.add_event(
+                run.run_id, "info", f"{pending} new documents {verb} for review"
+            )
+        if skipped_blocked:
+            self._state.add_event(
+                run.run_id, "info", f"skipped {skipped_blocked} blocked documents"
+            )
 
     def _warn_unused_rules(
         self, job: JobConfig, run: RunRow, files: Sequence[ScannedFile]
@@ -384,9 +481,17 @@ class JobRunner:
                 )
             return {source}
 
+        # Released while it waited for review: index it, even though the file is unchanged.
+        released = (
+            state_row is not None
+            and state_row.status == "pending_review"
+            and self._released(job, source)
+        )
+
         # Stage 1: same stat and same params — untouched, zero I/O.
         if (
-            state_row is not None
+            not released
+            and state_row is not None
             and state_row.params_sha == params_sha
             and state_row.size == file.size
             and state_row.mtime_ns == file.mtime_ns
@@ -399,7 +504,8 @@ class JobRunner:
 
         # Stage 2: touch-only change — advance the stat, do not re-embed.
         if (
-            state_row is not None
+            not released
+            and state_row is not None
             and state_row.params_sha == params_sha
             and state_row.content_sha == content_sha
         ):
@@ -414,6 +520,7 @@ class JobRunner:
             processed = process_file(
                 file.abs_path, file.rel_path, job.chunking, self._settings, self._tika
             )
+            processed = apply_table_options(processed, file.rel_path, job.chunking)
         except TikaError as exc:
             run.docs_failed += 1
             if not dry_run:
@@ -432,6 +539,10 @@ class JobRunner:
                 run.run_id, "error", f"extraction failed: {exc}", source=source
             )
             return {source}
+
+        quality = assess_quality(processed)
+        if not dry_run:
+            self._state.set_quality(job.id, source, quality.flags, quality.detail, run.run_id)
 
         if processed.status == "unsupported":
             if not dry_run:
@@ -488,6 +599,23 @@ class JobRunner:
                 self._state.upsert_document(state_row)
             run.docs_unchanged += 1
             return {source} | self._embedded_sources_in_state(job, source)
+
+        if self._waits_for_review(job, state_row, source, quality):
+            self._pending[run.run_id] = self._pending.get(run.run_id, 0) + 1
+            if not dry_run:
+                self._save_row(
+                    job,
+                    run,
+                    file,
+                    source,
+                    "pending_review",
+                    params_sha,
+                    content_sha=content_sha,
+                    text_sha=text_sha,
+                    media_type=processed.media_type,
+                    rights_sha=written_rights,
+                )
+            return {source}
 
         if dry_run:
             run.docs_indexed += 1
@@ -566,6 +694,7 @@ class JobRunner:
 
         file_mtime_iso = datetime.fromtimestamp(file.mtime_ns / 1e9, tz=UTC).isoformat()
         ingested_at = now_iso()
+        extras = option_payloads(job, processed, len(chunks))
         # From the scanned file, not rel_path: an embedded document takes the
         # rights of its container.
         access = job.target.access_payload(file.rel_path)
@@ -593,6 +722,7 @@ class JobRunner:
                 "embedding_model": model,
             }
             payload.update(access)
+            payload.update(extras[index])
             payload.update(job.target.extra_payload)
             points.append(
                 PointStruct(id=point_id(job.id, source, index), vector=vector, payload=payload)
@@ -602,7 +732,8 @@ class JobRunner:
         run.docs_indexed += 1
         run.chunks_upserted += len(points)
 
-        # The state row commits only now — after every chunk is upserted.
+        # The state row commits only now — after every chunk is upserted. The change
+        # event follows it, so a crash in between loses no committed document.
         self._save_row(
             job,
             run,
@@ -617,6 +748,7 @@ class JobRunner:
             rel_path=rel_path,
             rights_sha=access_sha(access),
         )
+        self.changes.indexed(job, run.run_id, source, content_sha)
         return True
 
     def _reconcile_access(
@@ -671,9 +803,12 @@ class JobRunner:
         """Each attachment becomes its own document under parent!name."""
         produced: set[str] = set()
         current: set[str] = set()
+        blocked = self._state.blocked_sources(job.id)
         for embedded in processed.embedded:
             embedded_source = f"{parent_source}!{embedded.name}"
             current.add(embedded_source)
+            if embedded_source in blocked:
+                continue
             chunks = chunk_paragraphs(
                 embedded.text, job.chunking.words, job.chunking.overlap
             )
@@ -712,6 +847,7 @@ class JobRunner:
             writer.delete_by_source(job.target.collection, job.id, source)
             self._state.delete_document(job.id, source)
             run.docs_deleted += 1
+            self.changes.removed(job, run.run_id, source)
         return produced
 
     def _embedded_sources_in_state(self, job: JobConfig, parent_source: str) -> set[str]:
@@ -752,6 +888,7 @@ class JobRunner:
             writer.delete_by_source(collection, job.id, source)
             self._state.delete_document(job.id, source)
             run.docs_deleted += 1
+            self.changes.removed(job, run.run_id, source)
 
     # ── state row helper ─────────────────────────────────────────────────────
 
