@@ -30,7 +30,7 @@ from qdrant_client.models import (
 
 from embed.sparse import MIN_QDRANT_VERSION, SPARSE_MODEL, SPARSE_VECTOR_NAME, supports_bm25
 from store.indexes import ensure_payload_indexes
-from store.meta import make_meta_point, meta_point_id
+from store.meta import META_VECTOR, make_meta_point, meta_point_id
 
 
 class DimensionMismatchError(RuntimeError):
@@ -221,6 +221,66 @@ class QdrantWriter:
             return None
         payload = records[0].payload
         return dict(payload) if payload else None
+
+    def read_meta_if_present(self, collection: str) -> dict[str, object] | None:
+        """Like read_meta, but None (and nothing created) on a Qdrant without
+        the meta collection."""
+        if self._meta_collection not in self.collection_names():
+            return None
+        return self.read_meta(collection)
+
+    def write_meta_record(self, collection: str, payload: Mapping[str, object]) -> None:
+        """Write the meta record of ``collection`` with exactly ``payload``.
+
+        For collections the ingester manages outside a job run (the tuning
+        sandboxes), whose record carries fields of their own.
+        """
+        self._ensure_meta_collection()
+        self._client.upsert(
+            collection_name=self._meta_collection,
+            points=[
+                PointStruct(
+                    id=meta_point_id(collection),
+                    vector=META_VECTOR,
+                    payload={**payload, "collection": collection},
+                )
+            ],
+            wait=True,
+        )
+
+    def delete_meta_record(self, collection: str) -> None:
+        if self._meta_collection not in self.collection_names():
+            return
+        self._client.delete(
+            collection_name=self._meta_collection,
+            points_selector=FilterSelector(
+                filter=Filter(
+                    must=[FieldCondition(key="collection", match=MatchValue(value=collection))]
+                )
+            ),
+            wait=True,
+        )
+
+    def meta_records(self) -> list[dict[str, object]]:
+        """Every meta record of this Qdrant (one per collection, so few)."""
+        if self._meta_collection not in self.collection_names():
+            return []
+        records: list[dict[str, object]] = []
+        offset = None
+        while True:
+            page, offset = self._client.scroll(
+                collection_name=self._meta_collection,
+                limit=256,
+                offset=offset,
+                with_payload=True,
+            )
+            records.extend(dict(point.payload or {}) for point in page)
+            if offset is None:
+                return records
+
+    def delete_collection(self, collection: str) -> None:
+        if collection in self.collection_names():
+            self._client.delete_collection(collection_name=collection)
 
     # ── writes and deletes ───────────────────────────────────────────────────
 

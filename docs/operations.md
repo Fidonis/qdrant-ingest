@@ -223,6 +223,75 @@ empty one, see the failure scenarios above).
 Version 4 is not used. No step changes `params_sha`, so an upgrade never
 re-embeds a document by itself.
 
+## Tuning the chunking
+
+Two endpoints try chunking settings on a few files of a job without touching
+its collection, its state or its run history. Both read the files as the
+job's last sync left them (a local source as it is), so a remote source needs
+one run or dry run first; without any file the answer is `409`. Files are
+named by their path relative to the source root, as the document listing names
+them, and only paths the job's own scan yields are accepted (`422` otherwise).
+At most 10 files per request; without `files`, `sample` files (default 3) are
+spread over the scan. `chunking` is laid over the job's own settings, so
+`{"words": 300}` keeps the job's overlap; the result must still be valid.
+
+### Preview
+
+```
+POST /v1/jobs/{job_id}/chunk-preview
+{"files": ["manuals/pump.pdf"], "chunking": {"words": 300, "overlap": 30}, "max_chunks": 50}
+```
+
+Extracts and chunks, embeds and writes nothing:
+
+```json
+{
+  "job_id": "manuals",
+  "chunking": {"strategy": "auto", "words": 300, "overlap": 30},
+  "files": [
+    {"rel_path": "manuals/pump.pdf", "size": 48211, "status": "ok", "error": null,
+     "media_type": "application/pdf", "extraction": "tika",
+     "chunk_count": 14, "truncated": false,
+     "chunks": [{"index": 0, "text": "...", "chars": 1841, "words": 300,
+                 "page_start": 1, "page_end": 2}]}
+  ],
+  "summary": {"files": 1, "chunks": 14, "min_chars": 402, "max_chars": 1985, "avg_chars": 1710}
+}
+```
+
+`status` is `ok`, `no_text`, `unsupported`, `too_large` or `failed_extract`
+(with `error`).
+
+### Sandbox
+
+```
+POST /v1/sandbox
+{"job_id": "manuals", "files": [], "sample": 5, "chunking": {"words": 300}, "ttl_seconds": 3600}
+```
+
+answers `202` and builds, in the background, a temporary collection
+`_tune_<id>` on the job's connection: the sample, chunked with the variant,
+embedded with the job's model and written with the job's access fields
+(`acl_tags`, `acl_users`, `acl_groups`, per folder as a run would write them),
+with the job's `hybrid` setting. Its `_collection_meta` record carries the
+target collection's `data_class` and a `sandbox` record:
+
+```json
+{"id": "3f9c0a1b2d4e", "collection": "_tune_3f9c0a1b2d4e", "job_id": "manuals",
+ "target_collection": "manuals", "connection": "primary", "status": "building",
+ "created_at": "...", "expires_at": "...", "chunking": {...}, "hybrid": false,
+ "files": ["..."], "documents": 0, "chunks": 0, "skipped": [], "error": null,
+ "data_class": "internal", "embedding_model": "nomic-embed-text"}
+```
+
+`GET /v1/sandbox/{id}` shows the same object; `status` becomes `ready` or
+`failed` (with `error`). `GET /v1/sandbox` lists all sandboxes,
+`DELETE /v1/sandbox/{id}` removes one at once. `ttl_seconds` lies between 60
+and 86400 (default 3600); a sweep removes expired sandboxes, collection and
+meta record, at startup and every minute. It reads the meta records, so a
+restart forgets none. At most 5 sandboxes exist at a time (`409` beyond) and
+one holds at most 5000 chunks. Neither endpoint is offered over MCP.
+
 ## Metrics
 
 `GET /metrics` (Prometheus text format):

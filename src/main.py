@@ -16,6 +16,7 @@ from connections.registry import ConnectionRegistry
 from embed import EmbeddingClient, EmbeddingLimiter, LimitedEmbedder
 from engine import JobRunner, LockingRunner
 from engine.service import JobEngine
+from engine.tuning import TuningService
 from extract import TikaClient
 from mcp_app import OIDCValidator, build_mcp_app
 from sources import sync_job
@@ -101,6 +102,13 @@ def build_engine(settings: Settings, metrics: Metrics) -> JobEngine:
             "tika": tika.ping,
         },
         metrics_hook=metrics.record_run,
+        tuning=TuningService(
+            settings,
+            tika,
+            embedder_for,
+            registry.writer,
+            registry.names,
+        ),
     )
 
 

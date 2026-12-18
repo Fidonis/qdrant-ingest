@@ -21,6 +21,7 @@ from config import APP_VERSION, Settings
 from connections.registry import ConnectionRegistry, UnknownConnectionError
 from engine.locks import LockingRunner, RunRejectedError
 from engine.runner import FullScope, Mode
+from engine.tuning import TuningService
 from scheduler import IngestScheduler, jobs_to_run_on_startup
 from sources import scan_tree
 from state import RunRow, StateStore, instant_iso, now_iso, parse_instant
@@ -52,6 +53,7 @@ DOCUMENT_ORDERS = ("path", "recent")
 # time out, which would push /health past its own healthcheck timeout and mark
 # a perfectly serving container unhealthy.
 _DEPS_PROBE_INTERVAL = 15.0
+_SANDBOX_SWEEP_INTERVAL = 60.0
 
 
 class UnknownJobError(Exception):
@@ -74,8 +76,11 @@ class JobEngine:
         environ: Mapping[str, str] | None = None,
         secret_store: SecretStore | None = None,
         metrics_hook: Callable[[RunRow], None] | None = None,
+        tuning: TuningService | None = None,
     ) -> None:
         self._settings = settings
+        # Chunk preview and sandboxes; None in a build wired without them.
+        self.tuning = tuning
         self._state = state
         self._registry = registry
         self._locking = locking
@@ -135,6 +140,10 @@ class JobEngine:
                 target=self._poll_config, name="config-poll", daemon=True
             )
             self._poll_thread.start()
+        if self.tuning is not None:
+            threading.Thread(
+                target=self._sweep_sandboxes, name="sandbox-sweep", daemon=True
+            ).start()
         if self._dep_probes:
             self._deps_thread = threading.Thread(
                 target=self._poll_deps, name="deps-probe", daemon=True
@@ -697,6 +706,16 @@ class JobEngine:
             self._deps_checked_at = now_iso()
         return probed
 
+    def _sweep_sandboxes(self) -> None:
+        """Remove expired tuning sandboxes, at startup and then every minute."""
+        assert self.tuning is not None
+        while not self._shutdown.is_set():
+            try:
+                self.tuning.cleanup()
+            except Exception:
+                log.warning("sandbox sweep failed", exc_info=True)
+            self._shutdown.wait(_SANDBOX_SWEEP_INTERVAL)
+
     def _poll_deps(self) -> None:
         while not self._shutdown.is_set():
             self.refresh_deps()
@@ -718,5 +737,9 @@ class JobEngine:
             "config_error": config_error,
             "deps": deps,
             "deps_checked_at": checked_at,
-            "features": [*FEATURES, *(["secret_store"] if self._secret_store else [])],
+            "features": [
+                *FEATURES,
+                *(["secret_store"] if self._secret_store else []),
+                *(["chunk_preview", "sandbox"] if self.tuning else []),
+            ],
         }
