@@ -100,7 +100,7 @@ def build_remote_config(
             lines.append(f"user = {source.user}")
         if source.password:
             lines.append(f"pass = {obscure(resolve_secret(source.password, environ))}")
-        remote_path = ""
+        remote_path = source.path.strip("/")
     elif isinstance(source, SftpSource):
         lines.append("type = sftp")
         lines.append(f"host = {source.host}")

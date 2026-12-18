@@ -86,6 +86,9 @@ class WebdavSource(_SourceBase):
     vendor: str = "other"
     user: str = ""
     password: SecretRef | None = Field(default=None, alias="pass")
+    # Folder below the URL, as rclone's remote path; a job that references a
+    # named source appends its own path here.
+    path: str = ""
 
 
 class SftpSource(_SourceBase):
@@ -168,6 +171,25 @@ SourceConfig = Annotated[
     | HttpSource,
     Field(discriminator="type"),
 ]
+
+
+class SourceRefConfig(_StrictModel):
+    """A job's reference to a named source (see catalog.named_sources)."""
+
+    ref: Slug
+    # Below the named source's own path, prefix or bucket folder.
+    path: str = ""
+    # Defaults to the job id: the label names the job's cache directory, so it
+    # is never shared.
+    label: Slug | None = None
+
+    @field_validator("path")
+    @classmethod
+    def _plain_relative(cls, value: str) -> str:
+        path = value.strip("/")
+        if path and any(part in ("", ".", "..") for part in path.split("/")):
+            raise ValueError("path must be a plain relative path without '.' or '..'")
+        return path
 
 
 # ── Job sections ──────────────────────────────────────────────────────────────
@@ -343,6 +365,9 @@ class JobConfig(_StrictModel):
     mcp_allow_full: bool = False
     expand_embedded: bool = False
     source_template: str = "{scheme}://{label}/{rel_path}"
+    # Set by the loader when ``source`` was a reference to a named source;
+    # ``source`` then holds the resolved definition.
+    source_ref: SourceRefConfig | None = None
 
     @field_validator("source_template")
     @classmethod

@@ -204,6 +204,10 @@ def create_app(
     def list_collections() -> list[dict[str, Any]]:
         return engine.collections()
 
+    @v1.get("/sources")
+    def list_sources() -> list[dict[str, Any]]:
+        return engine.named_sources()
+
     @v1.get("/config")
     def get_config() -> dict[str, Any]:
         return engine.config_info()

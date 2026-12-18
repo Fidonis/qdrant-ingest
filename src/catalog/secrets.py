@@ -70,3 +70,8 @@ def resolve_secret(name: str, environ: Mapping[str, str] | None = None) -> str:
             explain_missing(name, env) or f"environment variable '{name}' is not set"
         )
     return value
+
+
+def describe_secret_ref(name: str) -> dict[str, str]:
+    """Where a validated reference is answered from, without its value."""
+    return {"origin": "local", "reference": f"${{env:{name}}}"}

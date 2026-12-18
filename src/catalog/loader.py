@@ -20,6 +20,7 @@ import yaml
 from apscheduler.triggers.cron import CronTrigger
 from pydantic import ValidationError
 
+from catalog.named_sources import NamedSource, parse_named_sources, resolve_source_ref
 from catalog.schema import JobConfig, LocalSource
 from catalog.secrets import explain_missing
 from config import Settings
@@ -45,6 +46,8 @@ class LoadResult:
     jobs: list[JobConfig] = field(default_factory=list)
     errors: list[CatalogIssue] = field(default_factory=list)
     checksum: str | None = None
+    # Named sources that validated, by name (see catalog.named_sources).
+    sources: dict[str, NamedSource] = field(default_factory=dict)
     loaded_at: datetime = field(default_factory=lambda: datetime.now(tz=UTC))
 
     @property
@@ -340,6 +343,10 @@ def _validate_document(
             )
         )
 
+    named, source_issues = parse_named_sources(document.get("sources"))
+    result.sources = named
+    result.errors.extend(CatalogIssue(None, issue.field, issue.message) for issue in source_issues)
+
     raw_jobs = document.get("jobs") or []
     if not isinstance(raw_jobs, list):
         result.errors.append(CatalogIssue(None, "jobs", "jobs must be a list"))
@@ -351,6 +358,13 @@ def _validate_document(
             continue
         job_id = raw_job.get("id") if isinstance(raw_job.get("id"), str) else None
         known_defaults = {key: defaults[key] for key in defaults if key in _DEFAULTS_SECTIONS}
+        raw_job, ref_issues = resolve_source_ref(raw_job, named)
+        if ref_issues:
+            result.errors.extend(
+                CatalogIssue(job_id or f"jobs[{index}]", issue.field, issue.message)
+                for issue in ref_issues
+            )
+            continue
         merged = _deep_merge(known_defaults, raw_job)
         try:
             job = JobConfig.model_validate(merged)

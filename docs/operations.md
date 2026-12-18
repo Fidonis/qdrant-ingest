@@ -208,7 +208,7 @@ container is never restart-looped by its own healthcheck. Read the body:
   "config_error": "jobs_file: jobs.yaml not found",
   "deps": {"qdrant": true, "embeddings": true, "tika": false},
   "deps_checked_at": "2026-08-14T10:58:23.112000+00:00",
-  "features": ["run_progress", "documents", "validate", "delete_runs", "secret_store"]
+  "features": ["run_progress", "documents", "validate", "delete_runs", "named_sources", "secret_store"]
 }
 ```
 
@@ -243,6 +243,8 @@ degraded on that basis.
    `failed_extract` or `failed_embed`, with the last error. `status=` filters,
    `q=` searches the path, `run_id=` lists what one run touched (a file the run
    found unchanged is not touched and is not listed).
-5. `POST /v1/config/validate` with `{"raw": "<catalog text>"}` — whether a
+5. `GET /v1/sources` — the named sources of the catalog and which jobs use
+   each of them.
+6. `POST /v1/config/validate` with `{"raw": "<catalog text>"}` — whether a
    candidate catalog would load, with the errors per job and field. Nothing is
    written and the running catalog is not touched.

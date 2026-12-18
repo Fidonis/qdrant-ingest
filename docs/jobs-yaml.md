@@ -89,6 +89,9 @@ defaults:           # merged under every job; job keys win
   schedule:  {...}
   safety:    {...}
 
+sources:            # optional, see Named sources
+  - name: ...
+
 jobs:
   - id: ...
 ```
@@ -188,7 +191,7 @@ makes a new source a configuration question rather than a code change.
 |---|---|---|
 | `local` | `path` (below `/data/local`) | — |
 | `s3` | `bucket` | `access_key_id`, `secret_access_key` |
-| `webdav` | `url` | `pass` |
+| `webdav` | `url` (`path` optional, a folder below it) | `pass` |
 | `sftp` | `host` | `pass`, `key_file` (PEM content, not a path) |
 | `smb` | `host`, `share` | `pass` |
 | `ftp` | `host` | `pass` |
@@ -198,6 +201,55 @@ makes a new source a configuration question rather than a code change.
 
 Every source takes a `label` (the authority in the `source` URI) and
 optional `rclone_flags`.
+
+## Named sources
+
+When several jobs read from one system (ten folders of one Nextcloud, say),
+the source can be declared once under `sources` and referenced by name:
+
+```yaml
+sources:
+  - name: company-cloud
+    type: webdav
+    url: https://cloud.example.com/remote.php/dav/files/svc-ingest
+    vendor: nextcloud
+    user: svc-ingest
+    pass: ${env:QI_SECRET_NEXTCLOUD_APP_PASSWORD}
+
+jobs:
+  - id: hr-policies
+    source:
+      ref: company-cloud
+      path: HR                # optional, below the source
+    # ...
+  - id: sales-offers
+    source:
+      ref: company-cloud
+      path: Sales/Offers
+      label: offers           # optional, defaults to the job id
+    # ...
+```
+
+- A named source takes every field of its type except `label`, plus a unique
+  `name` (same rule as a job id).
+- A job's `source` is either an inline definition, exactly as before, or a
+  reference with `ref`, an optional `path` and an optional `label`.
+- The loader replaces the reference with the definition it stands for before
+  the job is validated, so the job behaves exactly like one that carries the
+  same definition inline. Changing the named source, its URL or its
+  credential, changes every job that references it at the next load.
+- `path` is appended to the type's own folder field: `prefix` for `s3` and
+  `azureblob`, `path` for `webdav`, `sftp`, `smb`, `ftp` and `local`. `gdrive`
+  and `http` take no path. It may not contain `.` or `..` segments.
+- `label` stays per job and defaults to the job id. It names the directory a
+  sync lands in and appears in every `source` URI, so jobs never share it.
+- A named source that does not validate is reported under `sources.<name>`,
+  and every job that references it fails with it.
+- `GET /v1/jobs/{id}` shows such a job's `source` as the reference and the
+  definition it resolved to as `resolved_source` (secrets masked).
+  `GET /v1/sources` lists the named sources as written (references only,
+  never a value), where each credential comes from, and the jobs that use
+  them.
 
 ## Filters
 
