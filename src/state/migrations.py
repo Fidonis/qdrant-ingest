@@ -1,8 +1,10 @@
 """Forward-only schema migrations.
 
-Applied at store construction inside a single explicit transaction; the
-current version lives in ``schema_meta.schema_version``. A database written
-by a newer release refuses to open instead of guessing.
+Applied at store construction inside a single explicit transaction. Every
+applied version is recorded in ``schema_migrations``, and any known version
+missing there is applied, also below the highest one; ``schema_meta.
+schema_version`` holds the highest. A database written by a newer release, or
+with a version this release does not know, refuses to open instead of guessing.
 
 Statements are stored individually (not as one script) because
 ``executescript`` would issue an implicit COMMIT and break transactionality.
@@ -187,26 +189,65 @@ def current_version(conn: sqlite3.Connection) -> int:
     return int(value[0]) if value else 0
 
 
+_APPLIED_TABLE = """
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      version     INTEGER PRIMARY KEY,
+      applied_at  TEXT    NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+    )
+"""
+
+
+def applied_versions(conn: sqlite3.Connection) -> set[int]:
+    """The migrations a database has received, each recorded on its own."""
+    row = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'"
+    ).fetchone()
+    if row is None:
+        # Written before versions were recorded one by one: such a release applied
+        # every migration up to its stored version, so the known ones up to it count.
+        version = current_version(conn)
+        return {target for target, _ in MIGRATIONS if target <= version}
+    return {int(each[0]) for each in conn.execute("SELECT version FROM schema_migrations")}
+
+
 def apply_migrations(conn: sqlite3.Connection) -> None:
-    """Bring the schema up to LATEST_VERSION. Requires autocommit mode."""
+    """Apply every known migration the database has not received. Requires autocommit.
+
+    Each version is recorded on its own, so a migration whose number is below one
+    already applied still runs: versions are assigned on parallel branches and do
+    not necessarily arrive in numeric order. ``schema_version`` keeps the highest
+    applied version, so an older release still refuses a newer database.
+    """
     version = current_version(conn)
-    if version > LATEST_VERSION:
+    known = {target for target, _ in MIGRATIONS}
+    applied = applied_versions(conn)
+    if version > LATEST_VERSION or applied - known:
+        unknown = sorted(applied - known) or [version]
         raise SchemaVersionError(
-            f"state database schema is version {version}, "
-            f"but this release supports at most {LATEST_VERSION}"
+            f"state database has schema version(s) {unknown} this release does not know; "
+            f"it supports at most {LATEST_VERSION}"
         )
-    pending = [(target, statements) for target, statements in MIGRATIONS if target > version]
-    if not pending:
+    pending = [(target, statements) for target, statements in MIGRATIONS if target not in applied]
+    recorded = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'"
+    ).fetchone()
+    if not pending and recorded is not None:
         return
     conn.execute("BEGIN IMMEDIATE")
     try:
+        conn.execute(_APPLIED_TABLE)
+        for target in sorted(applied):
+            conn.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version) VALUES (?)", (target,)
+            )
         for target, statements in pending:
             for statement in statements:
                 conn.execute(statement)
-            conn.execute(
-                "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)",
-                (SCHEMA_VERSION_KEY, str(target)),
-            )
+            conn.execute("INSERT INTO schema_migrations (version) VALUES (?)", (target,))
+        conn.execute(
+            "INSERT OR REPLACE INTO schema_meta (key, value) VALUES (?, ?)",
+            (SCHEMA_VERSION_KEY, str(max(applied | {t for t, _ in pending}))),
+        )
         conn.execute("COMMIT")
     except BaseException:
         conn.execute("ROLLBACK")
