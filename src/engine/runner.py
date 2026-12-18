@@ -22,6 +22,7 @@ from typing import Literal
 
 from qdrant_client.models import PointStruct
 
+from catalog.connect import CORRELATION_ID, RegistryError
 from catalog.schema import ACCESS_FIELDS, JobConfig, LocalSource
 from chunk import chunk_paragraphs
 from config import Settings
@@ -104,6 +105,8 @@ class JobRunner:
             phase="scanning" if skip_sync or isinstance(job.source, LocalSource) else "syncing",
         )
         self._state.create_run(run)
+        # Reads from the connection registry carry the run id into its audit.
+        correlation = CORRELATION_ID.set(run.run_id)
         try:
             self._execute(
                 job,
@@ -121,11 +124,17 @@ class JobRunner:
             run.status = "failed"
             run.error = str(exc)
             self._state.add_event(run.run_id, "error", str(exc), source="embed")
+        except RegistryError as exc:
+            run.status = "failed"
+            run.error = f"connection registry: {exc}"
+            self._state.add_event(run.run_id, "error", run.error, source="sync")
         except Exception as exc:
             log.exception("[%s] run %s crashed", job.id, run.run_id)
             run.status = "failed"
             run.error = f"{type(exc).__name__}: {exc}"
             self._state.add_event(run.run_id, "error", run.error)
+        finally:
+            CORRELATION_ID.reset(correlation)
 
         if run.status == "running":
             run.status = "success"

@@ -77,6 +77,43 @@ out of casual sight (a copy of the file, a diff, a screenshot, a log). It does
 not keep it from someone who can read both files, which is the same level as
 the api-keys in `connections.yaml`.
 
+### From a connection registry
+
+A secret field may instead name an account of a connection registry, the
+central place where the credentials of target systems are stored, rotated and
+audited:
+
+```yaml
+source:
+  type: webdav
+  label: nextcloud-hr
+  url: https://cloud.example.com/remote.php/dav/files/svc-ingest/HR
+  vendor: nextcloud
+  pass: ${connect:svc-rag-ingest}
+```
+
+- The account is fetched at the start of every run with the ingester's own
+  service identity, once per account, and kept in memory only. The run id
+  travels with the request, so the registry's audit entry of the read leads
+  back to the run.
+- The value never reaches `jobs.yaml`, `rclone.conf`, the state database, a
+  run event or a log line: rclone gets it through the environment of its own
+  process (`RCLONE_CONFIG_<LABEL>_<OPTION>`), not through its config file.
+- Each field takes the account's value of the same meaning: `pass` takes
+  `password`, `key_file` takes `private_key`, the S3, Azure and Drive fields
+  take the value of their own name. When the source sets no `user`, the
+  account's username is used.
+- A refused, unknown or unreachable account fails the run before anything is
+  synced, with the account and the registry's reason in the run's error
+  (`connection registry: registry refused account 'svc-rag-ingest': ...`).
+- The registry is reached through a small client interface
+  (`catalog.connect.CredentialRegistry`: `fetch(account, correlation_id)`
+  returns the account's username and named values). An installation without a
+  registry client keeps using the environment and the store above, and a job
+  that references the registry there is a load error. `/health` lists
+  `connect_registry` under `features` when a client is configured, and
+  `GET /v1/sources` shows `origin: connect` for such a credential.
+
 ## Top-level structure
 
 ```yaml

@@ -1,0 +1,245 @@
+"""Source credentials from a connection registry: ${connect:<account>}."""
+
+import functools
+import logging
+import stat
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+from pydantic import ValidationError
+
+from catalog import load_catalog
+from catalog.connect import RegistryCredential, RegistryError, resolve_source_secrets
+from catalog.schema import JobConfig, WebdavSource
+from config import Settings
+from engine import JobRunner
+from extract import TikaClient
+from sources.rclone import build_remote, sync_job
+
+from conftest import EngineHarness
+from fakes.registry import FakeRegistry
+from support import TEST_CONNECTION
+
+SECRET = "s3cr3t-from-registry"
+
+DAV = {
+    "type": "webdav",
+    "label": "dav",
+    "url": "https://cloud.example.com/remote.php/dav/files/svc-ingest",
+    "vendor": "nextcloud",
+    "pass": "${connect:svc-rag-ingest}",
+}
+
+
+def _registry() -> FakeRegistry:
+    return FakeRegistry(
+        {"svc-rag-ingest": RegistryCredential("svc-ingest", {"password": SECRET})}
+    )
+
+
+def _job(**source: Any) -> JobConfig:
+    return JobConfig.model_validate(
+        {
+            "id": "dav-job",
+            "source": {**DAV, **source},
+            "target": {"collection": "col-a", "connection": TEST_CONNECTION},
+            "mode": "upsert",
+            "embedding": {"model": "test-model"},
+        }
+    )
+
+
+# ── references ───────────────────────────────────────────────────────────────
+
+
+def test_a_registry_reference_is_kept_as_its_account() -> None:
+    source = _job().source
+    assert isinstance(source, WebdavSource)
+    assert source.password == "connect:svc-rag-ingest"
+    assert source.secret_env_names() == {"password": "connect:svc-rag-ingest"}
+
+
+@pytest.mark.parametrize("value", ["${connect:}", "${connect:a b}", "${connect:-x}"])
+def test_a_malformed_account_is_rejected(value: str) -> None:
+    with pytest.raises(ValidationError, match="registry account"):
+        _job(**{"pass": value})
+
+
+def _catalog(tmp_path: Path, configured: bool | None) -> list[tuple[str | None, str]]:
+    path = tmp_path / "jobs.yaml"
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "version": 1,
+                "defaults": {"embedding": {"model": "m"}},
+                "jobs": [
+                    {
+                        "id": "dav-job",
+                        "source": DAV,
+                        "target": {"collection": "c", "connection": TEST_CONNECTION},
+                        "mode": "upsert",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    result = load_catalog(path, Settings(), environ={}, registry_configured=configured)
+    return [(issue.job_id, issue.field) for issue in result.errors]
+
+
+def test_without_a_registry_a_reference_is_a_load_error(tmp_path: Path) -> None:
+    assert _catalog(tmp_path, False) == [("dav-job", "source.password")]
+
+
+def test_with_a_registry_a_reference_needs_no_environment(tmp_path: Path) -> None:
+    assert _catalog(tmp_path, True) == []
+    assert _catalog(tmp_path, None) == []
+
+
+# ── resolution ───────────────────────────────────────────────────────────────
+
+
+def test_each_account_is_fetched_once_with_the_correlation_id() -> None:
+    registry = FakeRegistry(
+        {
+            "s3-acct": RegistryCredential(
+                "", {"access_key_id": "AKIA", "secret_access_key": "SECRET"}
+            )
+        }
+    )
+    secrets = resolve_source_secrets(
+        {"access_key_id": "connect:s3-acct", "secret_access_key": "connect:s3-acct"},
+        {},
+        registry,
+        correlation_id="run-7",
+    )
+    assert secrets.values == {"access_key_id": "AKIA", "secret_access_key": "SECRET"}
+    assert secrets.from_registry == {"access_key_id", "secret_access_key"}
+    assert registry.reads == [("s3-acct", "run-7")]
+    assert SECRET not in repr(secrets) and "AKIA" not in repr(secrets)
+
+
+def test_a_missing_value_or_registry_is_a_clear_error() -> None:
+    empty = FakeRegistry({"svc": RegistryCredential("u", {"token": "x"})})
+    with pytest.raises(RegistryError, match="has no value 'password' for field 'password'"):
+        resolve_source_secrets({"password": "connect:svc"}, {}, empty, correlation_id="r")
+    with pytest.raises(RegistryError, match="no connection registry is configured"):
+        resolve_source_secrets({"password": "connect:svc"}, {}, None, correlation_id="r")
+
+
+def test_registry_values_stay_out_of_the_config_file() -> None:
+    source = _job().source
+    secrets = resolve_source_secrets(
+        source.secret_env_names(), {}, _registry(), correlation_id="r"
+    )
+    config = build_remote(source, {}, lambda value: f"obscured({value})", secrets)
+    assert SECRET not in config.conf_text
+    assert "pass" not in config.conf_text and "user" not in config.conf_text
+    assert config.env == {
+        "RCLONE_CONFIG_DAV_PASS": f"obscured({SECRET})",
+        # The source names no user, so the account's username is used.
+        "RCLONE_CONFIG_DAV_USER": "svc-ingest",
+    }
+    assert SECRET not in repr(config)
+
+
+def test_a_user_in_the_job_wins_over_the_account() -> None:
+    source = _job(user="other").source
+    secrets = resolve_source_secrets(
+        source.secret_env_names(), {}, _registry(), correlation_id="r"
+    )
+    config = build_remote(source, {}, lambda value: value, secrets)
+    assert "user = other" in config.conf_text
+    assert "RCLONE_CONFIG_DAV_USER" not in config.env
+
+
+# ── sync and run ─────────────────────────────────────────────────────────────
+
+
+def _fake_rclone(tmp_path: Path) -> Path:
+    """An rclone stand-in: succeeds only when the password arrives in its environment."""
+    script = tmp_path / "bin" / "rclone"
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text(
+        "#!/bin/sh\n"
+        f'[ "$RCLONE_CONFIG_DAV_PASS" = "obscured({SECRET})" ] || exit 3\n'
+        f'[ "$RCLONE_CONFIG_DAV_USER" = "svc-ingest" ] || exit 4\n'
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+    return script
+
+
+def _settings(tmp_path: Path) -> Settings:
+    return Settings(state_dir=str(tmp_path / "state"), cache_dir=str(tmp_path / "cache"))
+
+
+def _files_under(root: Path) -> str:
+    return "".join(
+        path.read_text(encoding="utf-8", errors="replace")
+        for path in root.rglob("*")
+        if path.is_file()
+    )
+
+
+def test_sync_hands_the_secret_to_rclone_and_writes_none(tmp_path: Path) -> None:
+    rclone = _fake_rclone(tmp_path)
+    settings = _settings(tmp_path)
+    registry = _registry()
+    result = sync_job(
+        _job(),
+        settings,
+        {},
+        rclone_binary=str(rclone),
+        obscure=lambda value: f"obscured({value})",
+        registry=registry,
+    )
+    assert result.ok, (result.returncode, result.stderr_tail)
+    assert SECRET not in _files_under(tmp_path / "state")
+    assert registry.reads == [("svc-rag-ingest", "dav-job")]
+
+
+def _runner(engine: EngineHarness, tika: TikaClient, registry: FakeRegistry) -> JobRunner:
+    return JobRunner(
+        engine.settings,
+        engine.state,
+        lambda _connection: engine.writer,
+        tika,
+        embedder_factory=lambda _model: engine.embeddings,
+        sync_fn=functools.partial(
+            sync_job,
+            environ={},
+            rclone_binary=str(_fake_rclone(Path(engine.settings.state_dir).parent)),
+            obscure=lambda value: f"obscured({value})",
+            registry=registry,
+        ),
+    )
+
+
+def test_a_run_reads_the_registry_with_its_run_id(
+    engine: EngineHarness, tika_client: TikaClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    registry = _registry()
+    caplog.set_level(logging.DEBUG)
+    run = _runner(engine, tika_client, registry).run_job(_job(), "manual_rest")
+    assert run.status == "success", run.error
+    assert registry.reads == [("svc-rag-ingest", run.run_id)]
+    events = engine.state.list_events(run.run_id)
+    assert SECRET not in repr(events) + caplog.text
+    assert SECRET not in _files_under(Path(engine.settings.state_dir))
+
+
+def test_a_refused_account_fails_the_run_with_a_clear_message(
+    engine: EngineHarness, tika_client: TikaClient
+) -> None:
+    run = _runner(engine, tika_client, FakeRegistry({})).run_job(_job(), "manual_rest")
+    assert run.status == "failed"
+    assert run.error == (
+        "connection registry: registry refused account 'svc-rag-ingest': CONNECT-NOT-ALLOWED"
+    )
+    assert run.sync_status is None
+    assert engine.qdrant.payloads("col-a") == []

@@ -9,6 +9,7 @@ from fastapi import FastAPI
 
 from api.metrics import Metrics
 from api.rest import create_app as create_rest_app
+from catalog.connect import CredentialRegistry
 from catalog.location import resolve_location
 from catalog.secret_store import SecretStore, default_environ
 from config import Settings
@@ -42,7 +43,17 @@ def resolve_catalog_setting(settings: Settings) -> Settings:
     return settings
 
 
-def build_engine(settings: Settings, metrics: Metrics) -> JobEngine:
+def build_engine(
+    settings: Settings,
+    metrics: Metrics,
+    credential_registry: CredentialRegistry | None = None,
+) -> JobEngine:
+    """Wire the engine.
+
+    ``credential_registry`` answers ``${connect:<account>}`` references. This
+    build ships no client of its own, so without one such references are load
+    errors and the local store serves every credential.
+    """
     state = StateStore(Path(settings.state_dir) / "ingest.db")
     # The Qdrant instances jobs write to are declared in connections.yaml; the
     # registry resolves them and hands out one writer per connection.
@@ -84,7 +95,7 @@ def build_engine(settings: Settings, metrics: Metrics) -> JobEngine:
         registry.writer,
         tika,
         embedder_factory=embedder_for,
-        sync_fn=functools.partial(sync_job, environ=environ),
+        sync_fn=functools.partial(sync_job, environ=environ, registry=credential_registry),
     )
     locking = LockingRunner(runner, state, settings.lock_timeout)
     return JobEngine(
@@ -94,6 +105,7 @@ def build_engine(settings: Settings, metrics: Metrics) -> JobEngine:
         locking,
         environ=environ,
         secret_store=secret_store,
+        credential_registry=credential_registry,
         dep_probes={
             # ping() only hits GET /models, so any model string works here; the
             # per-job models are what the runs use.

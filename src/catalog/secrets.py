@@ -1,7 +1,8 @@
 """Secret references for the job catalog.
 
 No credential value ever lives in ``jobs.yaml``. Every secret-typed field
-accepts exactly the form ``${env:QI_SECRET_<NAME>}`` — a literal in such a
+accepts exactly the form ``${env:QI_SECRET_<NAME>}`` or, for an account of a
+connection registry, ``${connect:<account>}`` (see ``catalog.connect``) — a literal in such a
 field is a hard validation error, which makes the file commit-safe by
 construction rather than by convention.
 
@@ -17,7 +18,10 @@ from typing import Annotated, Any
 
 from pydantic import BeforeValidator
 
+from catalog.connect import connect_account, connect_ref, is_connect_ref
+
 _REF_RE = re.compile(r"^\$\{env:([A-Za-z0-9_]+)\}$")
+_CONNECT_RE = re.compile(r"^\$\{connect:([^}]*)\}$")
 _ALLOWED_NAME_RE = re.compile(r"^QI_SECRET_[A-Z0-9_]+$")
 
 
@@ -29,11 +33,15 @@ def parse_secret_ref(value: Any) -> str:
     """Validate a ``${env:...}`` reference and return the environment name."""
     if not isinstance(value, str):
         raise ValueError("secret fields accept only a ${env:QI_SECRET_<NAME>} reference")
+    connect = _CONNECT_RE.match(value.strip())
+    if connect is not None:
+        return connect_ref(connect.group(1))
     match = _REF_RE.match(value.strip())
     if match is None:
         raise ValueError(
             "literal credential values are not allowed in jobs.yaml; "
-            "use ${env:QI_SECRET_<NAME>} and put the value into the environment"
+            "use ${env:QI_SECRET_<NAME>} and put the value into the environment, "
+            "or ${connect:<account>} for an account of the connection registry"
         )
     name = match.group(1)
     if _ALLOWED_NAME_RE.match(name) is None:
@@ -44,8 +52,10 @@ def parse_secret_ref(value: Any) -> str:
     return name
 
 
-# After validation the field holds the *environment variable name*, never the
-# secret value itself. Resolution happens on use, via resolve_secret().
+# After validation the field holds the *environment variable name* (or
+# ``connect:<account>`` for a registry reference), never the secret value
+# itself. Resolution happens on use, via resolve_secret() or, for a source as a
+# whole, catalog.connect.resolve_source_secrets().
 SecretRef = Annotated[str, BeforeValidator(parse_secret_ref)]
 
 
@@ -63,6 +73,11 @@ def explain_missing(name: str, environ: Mapping[str, str]) -> str | None:
 
 def resolve_secret(name: str, environ: Mapping[str, str] | None = None) -> str:
     """Return the secret value for a validated reference name."""
+    if is_connect_ref(name):
+        raise SecretResolutionError(
+            f"registry account '{connect_account(name)}' is fetched per run, not from "
+            "the environment"
+        )
     env = os.environ if environ is None else environ
     value = env.get(name)
     if value is None or value == "":
@@ -74,4 +89,7 @@ def resolve_secret(name: str, environ: Mapping[str, str] | None = None) -> str:
 
 def describe_secret_ref(name: str) -> dict[str, str]:
     """Where a validated reference is answered from, without its value."""
+    if is_connect_ref(name):
+        account = connect_account(name)
+        return {"origin": "connect", "reference": f"${{connect:{account}}}", "account": account}
     return {"origin": "local", "reference": f"${{env:{name}}}"}

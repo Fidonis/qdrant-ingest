@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from catalog import LoadResult, load_catalog, load_catalog_bytes
+from catalog.connect import CredentialRegistry
 from catalog.named_sources import NamedSource
 from catalog.schema import JobConfig, LocalSource
 from catalog.secret_store import SecretStore
@@ -73,6 +74,7 @@ class JobEngine:
         dep_probes: Mapping[str, DepProbe] | None = None,
         environ: Mapping[str, str] | None = None,
         secret_store: SecretStore | None = None,
+        credential_registry: CredentialRegistry | None = None,
         metrics_hook: Callable[[RunRow], None] | None = None,
     ) -> None:
         self._settings = settings
@@ -86,6 +88,7 @@ class JobEngine:
         self._dep_probes.setdefault("qdrant", self._probe_qdrant)
         self._environ = environ
         self._secret_store = secret_store
+        self._credential_registry = credential_registry
         self._metrics_hook = metrics_hook
 
         self._config_lock = threading.Lock()
@@ -174,6 +177,7 @@ class JobEngine:
             self._settings,
             self._environ,
             known_connections=self._registry.names(),
+            registry_configured=self._credential_registry is not None,
         )
         with self._config_lock:
             # Transactional: a catalog with errors never replaces a working
@@ -268,7 +272,11 @@ class JobEngine:
         has right now, so the answer is the one a reload of that file would give.
         """
         result = load_catalog_bytes(
-            raw, self._settings, self._environ, known_connections=self._registry.names()
+            raw,
+            self._settings,
+            self._environ,
+            known_connections=self._registry.names(),
+            registry_configured=self._credential_registry is not None,
         )
         return {
             "ok": result.ok,
@@ -755,5 +763,9 @@ class JobEngine:
             "config_error": config_error,
             "deps": deps,
             "deps_checked_at": checked_at,
-            "features": [*FEATURES, *(["secret_store"] if self._secret_store else [])],
+            "features": [
+                *FEATURES,
+                *(["secret_store"] if self._secret_store else []),
+                *(["connect_registry"] if self._credential_registry else []),
+            ],
         }
