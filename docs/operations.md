@@ -92,6 +92,16 @@ documents either way.
 | `QI_OIDC_AUDIENCE` | `mcp-qdrant-ingest` | expected `aud` claim |
 | `QI_OIDC_OPERATOR_ROLE` | `qdrant-ingest-operator` | required realm role |
 | `QI_OIDC_JWKS_CACHE_TTL` | `3600` | discovery and JWKS cache TTL |
+| `QI_OIDC_JWKS_URL` | — | internal address of the signing keys (for example `https://keycloak:8443/realms/papaia/protocol/openid-connect/certs`); set, the keys are fetched from there and no discovery document is read. An unprefixed `OIDC_JWKS_URL` is ignored |
+| `QI_OIDC_DISCOVERY_URL` | — | internal address of the discovery document, used to find the keys when `QI_OIDC_JWKS_URL` is not set |
+
+Without either internal address the discovery document and the keys are
+fetched through `OIDC_ISSUER`, as before. With one of them the container needs
+no route to the public issuer URL. The `iss` claim is still checked against
+`OIDC_ISSUER` exactly, never against the issuer an internal discovery document
+names, since the tokens carry the public one. An internal address with a
+certificate of a private authority needs that authority in the container's
+trust store (`SSL_CERT_FILE`).
 
 Do not publish the control plane on a public hostname. It is a mutation API
 authenticated by a static token; its threat model is "another container on

@@ -111,6 +111,8 @@ def create_app(settings: Settings, engine: JobEngine, metrics: Metrics) -> FastA
             settings.oidc_issuer,
             settings.oidc_audience,
             jwks_cache_ttl=settings.oidc_jwks_cache_ttl,
+            jwks_url=settings.oidc_jwks_url,
+            discovery_url=settings.oidc_discovery_url,
         )
         # The app carries its own path: create_app registers it as an exact
         # route rather than mounting it, so the scope reaches it unchanged.
