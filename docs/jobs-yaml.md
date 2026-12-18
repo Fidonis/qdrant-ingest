@@ -215,6 +215,80 @@ everything anyway. `append` runs never touch existing documents, so a rights
 change in an append job reaches only documents added afterwards; run the job
 once in `upsert` or `full` mode to apply it to the rest.
 
+### Rights from Nextcloud
+
+Instead of writing `acl_rules` by hand, a `webdav` source with
+`vendor: nextcloud` can derive them from Nextcloud at every run:
+
+```yaml
+source:
+  type: webdav
+  label: team
+  url: https://cloud.example.com/remote.php/dav/files/svc-ingest
+  path: Team
+  vendor: nextcloud
+  user: svc-ingest
+  pass: ${env:QI_SECRET_NEXTCLOUD_APP_PASSWORD}
+  rights:
+    provider: nextcloud
+    group_map:                 # Nextcloud group -> identity provider group
+      HR: /hr
+      Management: /management
+    timeout_seconds: 30        # per request, optional
+```
+
+At every run, after the sync and before any document is written, the
+ingester reads with the source's own credentials, read-only (`GET` and
+`PROPFIND` only):
+
+- the group folders and the groups each one grants reading to
+  (`/index.php/apps/groupfolders/folders`);
+- the advanced permissions of the group folders that use them (WebDAV
+  property `nc:acl-list`) for the folders above the root and every folder of
+  the synced tree;
+- the user and group shares on the root, the folders above it and every item
+  below it (`/ocs/v2.php/apps/files_sharing/api/v1/shares`).
+
+From that it writes `acl_users` and `acl_groups` per folder, exactly as
+`acl_rules` would, so a change in Nextcloud reaches the points at the next
+`upsert` run without re-embedding (see above). The rules:
+
+- **Inside a group folder** the groups that may read it. Outside group
+  folders the job-wide `acl_users`/`acl_groups` of the target apply; without
+  them such files are readable by nobody.
+- **Shares** add the user or group they name to the shared file or folder and
+  everything below it. Public links, e-mail, federated, team and talk shares
+  grant nothing in search and are reported as warnings.
+- **Group names** are translated with `group_map`. A file or folder whose
+  rights involve a Nextcloud group missing from the map is **readable by
+  nobody** and appears in the run's warnings until the group is mapped.
+  User ids are written as Nextcloud has them, which matches when Nextcloud
+  takes its user ids from the identity provider's user names.
+- **Advanced permissions** are evaluated per level, as Nextcloud does. A level
+  that denies reading to a group or person keeps only the groups it allows
+  explicitly, because a member of the denied group may also be a member of an
+  inherited one; that can be narrower than Nextcloud, never wider. Rules for
+  single persons or teams are not turned into grants.
+- **Failing closed.** A group folder whose advanced permissions the service
+  user may not manage (and therefore not read in full) is readable by nobody.
+  When Nextcloud cannot be reached or answers with an error, the run fails
+  before anything is written; it never falls back to other rights.
+
+Requirements and limits:
+
+- The service user needs group folder administration rights (an
+  administrator, or delegated administration of the group folders app);
+  otherwise Nextcloud lists the folders without their groups and the run
+  fails with that message. For folders with advanced permissions it must be
+  allowed to manage them.
+- The `url` must have the form `.../remote.php/dav/files/<user>/...` (or the
+  older `.../remote.php/webdav/...` with `user` set).
+- `acl_rules` and a rights provider exclude each other, and the job's mode
+  must be `upsert` or `full`: `append` never updates indexed documents.
+- `GET /v1/jobs/{id}/rights` returns what the last run derived: the rights of
+  the root, every folder with its own rights (`prefix`, `users`, `groups`)
+  and the warnings. A dry run reads and reports, but does not store them.
+
 Releases up to 1.1 kept no record of the access fields they wrote. If
 `acl_tags` were removed from a job before the upgrade, documents indexed until
 then still carry them; one `full` run drops them.

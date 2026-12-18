@@ -19,6 +19,7 @@ from engine import JobRunner, LockingRunner
 from engine.service import JobEngine
 from extract import TikaClient
 from mcp_app import OIDCValidator, build_mcp_app
+from rights import derive_job_rights
 from sources import sync_job
 from state import StateStore
 
@@ -96,6 +97,9 @@ def build_engine(
         tika,
         embedder_factory=embedder_for,
         sync_fn=functools.partial(sync_job, environ=environ, registry=credential_registry),
+        rights_fn=functools.partial(
+            derive_job_rights, environ=environ, registry=credential_registry
+        ),
     )
     locking = LockingRunner(runner, state, settings.lock_timeout)
     return JobEngine(

@@ -75,7 +75,7 @@ def test_a_v1_database_gains_the_progress_columns_and_keeps_its_runs(tmp_path: P
         store.close()
     conn = sqlite3.connect(db_path)
     try:
-        assert current_version(conn) == LATEST_VERSION == 3
+        assert current_version(conn) == LATEST_VERSION == 4
     finally:
         conn.close()
 

@@ -43,6 +43,7 @@ FEATURES: tuple[str, ...] = (
     "validate",
     "delete_runs",
     "named_sources",
+    "rights_provider",
 )
 
 DOCUMENT_ORDERS = ("path", "recent")
@@ -340,6 +341,12 @@ class JobEngine:
                 }
             )
         return out
+
+    def job_rights(self, job: JobConfig) -> dict[str, Any] | None:
+        """The rights the job's provider derived at its last run that wrote anything."""
+        if job.rights_provider is None:
+            return None
+        return self._state.get_job_rights(job.id)
 
     def is_paused(self, job_id: str) -> bool:
         return job_id in self._paused

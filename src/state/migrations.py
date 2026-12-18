@@ -90,7 +90,25 @@ _V2: tuple[str, ...] = (
 # before this column existed had unless acl_tags were set (see engine.runner).
 _V3: tuple[str, ...] = ("ALTER TABLE documents ADD COLUMN rights_sha TEXT",)
 
-MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = ((1, _V1), (2, _V2), (3, _V3))
+# V4: the rights a rights provider derived for a job at its last run, as JSON, so a
+# client can show which folder is readable by whom without running anything.
+_V4: tuple[str, ...] = (
+    """
+    CREATE TABLE job_rights (
+      job_id      TEXT PRIMARY KEY,
+      run_id      TEXT NOT NULL,
+      derived_at  TEXT NOT NULL,
+      rights      TEXT NOT NULL
+    )
+    """,
+)
+
+MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = (
+    (1, _V1),
+    (2, _V2),
+    (3, _V3),
+    (4, _V4),
+)
 
 LATEST_VERSION = MIGRATIONS[-1][0]
 

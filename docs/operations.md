@@ -134,6 +134,8 @@ a release forces a clean re-embedding on the next run.
 | **Container restart mid-run** | SIGTERM stops cooperatively between documents and marks the run `interrupted`. SIGKILL leaves a `running` row, which is reconciled to `interrupted` at the next startup. At most one document's work is lost, and that document is detected as changed next time |
 | **State volume lost** | `upsert` re-extracts and re-embeds everything (correct, expensive) and deletes nothing (an empty state means nothing vanished). `append` with `append_probe: auto` detects it and rebuilds from the source facet. `full` is unaffected by construction |
 | **Cache volume lost** | rclone re-downloads with fresh modtimes ⇒ stage 1 says "changed" ⇒ stage 2 says "unchanged" ⇒ modtimes are advanced and **nothing is re-embedded** |
+| **Nextcloud rights cannot be read** | the run fails before it writes anything (`rights: Nextcloud answered GET ... with 403`); the points keep the rights of the last successful run |
+| **A Nextcloud group is not mapped** | the folders it may read are readable by nobody; the run warns with the group's name until `group_map` names it |
 | **A stored secret cannot be decrypted** | the jobs that reference it are not valid (`the stored secret 'X' cannot be decrypted`), `/health` is `degraded` and names `secrets.yaml`. Usually `QI_CONNECTIONS_SECRET` changed; store the secret again |
 | **`jobs.yaml` edited badly** | the previous registry keeps serving; errors under `GET /v1/config` and `/health.config_error` |
 | **Job renamed** | its old points become orphans, are detected at reload, listed under `GET /v1/orphans`, and cleaned with `DELETE /v1/orphans/{job_id}?confirm=true` |
@@ -208,7 +210,7 @@ container is never restart-looped by its own healthcheck. Read the body:
   "config_error": "jobs_file: jobs.yaml not found",
   "deps": {"qdrant": true, "embeddings": true, "tika": false},
   "deps_checked_at": "2026-08-14T10:58:23.112000+00:00",
-  "features": ["run_progress", "documents", "validate", "delete_runs", "named_sources", "secret_store"]
+  "features": ["run_progress", "documents", "validate", "delete_runs", "named_sources", "rights_provider", "secret_store"]
 }
 ```
 
@@ -243,8 +245,11 @@ degraded on that basis.
    `failed_extract` or `failed_embed`, with the last error. `status=` filters,
    `q=` searches the path, `run_id=` lists what one run touched (a file the run
    found unchanged is not touched and is not listed).
-5. `GET /v1/sources` — the named sources of the catalog and which jobs use
+5. `GET /v1/jobs/{id}/rights` — for a job whose source derives its rights
+   from Nextcloud, which folder the last run made readable by whom, and why
+   not (unmapped groups, unreadable permissions).
+6. `GET /v1/sources` — the named sources of the catalog and which jobs use
    each of them.
-6. `POST /v1/config/validate` with `{"raw": "<catalog text>"}` — whether a
+7. `POST /v1/config/validate` with `{"raw": "<catalog text>"}` — whether a
    candidate catalog would load, with the errors per job and field. Nothing is
    written and the running catalog is not touched.
