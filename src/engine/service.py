@@ -41,6 +41,7 @@ FEATURES: tuple[str, ...] = (
     "delete_runs",
     "document_extraction",
     "page_numbers",
+    "hybrid",
 )
 
 DOCUMENT_ORDERS = ("path", "recent")
@@ -617,10 +618,12 @@ class JobEngine:
                 entry["points"] = writer.count_points(collection)
                 entry["meta"] = writer.read_meta(collection)
                 entry["indexes"] = sorted(writer.payload_index_fields(collection))
+                entry["hybrid"] = writer.has_sparse_vector(collection)
             else:
                 entry["points"] = 0
                 entry["meta"] = None
                 entry["indexes"] = []
+                entry["hybrid"] = False
             result.append(entry)
         return result
 

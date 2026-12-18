@@ -35,7 +35,7 @@ from sources import ScannedFile, scan_tree, sync_job
 from sources.rclone import SyncResult
 from state import DocumentRow, RunRow, StateStore, now_iso
 from state.models import RunTrigger
-from store import QdrantWriter, point_id
+from store import QdrantWriter, point_id, point_vector
 
 log = logging.getLogger("engine")
 
@@ -197,13 +197,13 @@ class JobRunner:
         if not dry_run:
             if mode == "full" and scope == "collection":
                 # The supported way to change a collection's model/dimension.
-                writer.recreate_collection(collection, vector_dim)
+                writer.recreate_collection(collection, vector_dim, hybrid=job.target.hybrid)
                 self._state.delete_documents_for_collection(collection)
                 writer.upsert_meta(collection, model, vector_dim)
             elif mode == "full":
                 # Forget job state so every document re-extracts and re-embeds.
                 self._state.delete_documents_for_job(job.id)
-            writer.ensure_collection(collection, vector_dim, model)
+            writer.ensure_collection(collection, vector_dim, model, hybrid=job.target.hybrid)
 
         # Phase 3: scan.
         scan_root = (
@@ -605,7 +605,11 @@ class JobRunner:
             payload.update(access)
             payload.update(job.target.extra_payload)
             points.append(
-                PointStruct(id=point_id(job.id, source, index), vector=vector, payload=payload)
+                PointStruct(
+                    id=point_id(job.id, source, index),
+                    vector=point_vector(vector, chunk, hybrid=job.target.hybrid),
+                    payload=payload,
+                )
             )
 
         writer.upsert_points(job.target.collection, points)

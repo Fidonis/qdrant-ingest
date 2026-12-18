@@ -16,6 +16,7 @@ from pathlib import Path
 from catalog.schema import JobConfig
 from chunk import CHUNKER_VERSION
 from config import Settings
+from embed.sparse import SPARSE_MODEL
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -43,7 +44,7 @@ def job_params_sha(job: JobConfig, settings: Settings) -> str:
     # that reaches a run always has one.
     assert job.embedding.model is not None
     model = job.embedding.model
-    parts = (
+    parts: tuple[str, ...] = (
         model,
         job.chunking.strategy,
         str(job.chunking.words),
@@ -56,6 +57,10 @@ def job_params_sha(job: JobConfig, settings: Settings) -> str:
         str(settings.min_chars_per_page),
         str(job.expand_embedded),
     )
+    # Appended only when set, so the hash of a dense-only job stays what it was
+    # and an upgrade does not re-embed every document.
+    if job.target.hybrid:
+        parts += (f"sparse={SPARSE_MODEL}",)
     return sha256_bytes("|".join(parts).encode("utf-8"))
 
 

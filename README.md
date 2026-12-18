@@ -87,10 +87,15 @@ what lets several jobs share one collection: a job's scope is
 | `acl_users` / `acl_groups` | optional persons and groups allowed to read the document, keyword-indexed; set per job or per folder, see [Access fields](docs/jobs-yaml.md#access-fields) |
 | `ingest_job` / `ingest_run` | job scope and generation, keyword-indexed |
 | `title`, `file_name`, `rel_path`, `source_label` | provenance |
-| `chunk_index`, `total_chunks`, `file_type`, `media_type` | chunk metadata |
+| `chunk_index`, `total_chunks`, `file_type`, `media_type` | chunk metadata; `chunk_index` counts from 0 |
 | `page_start`, `page_end` | the first and the last page (1-based) the chunk comes from; PDF only, absent where the page cannot be told |
 | `file_mtime`, `file_size`, `content_sha256`, `ingested_at` | change tracking |
 | `embedding_model`, `collection` | which model wrote this |
+
+A collection created with `target.hybrid: true` also carries a sparse vector
+`text-sparse` per point (computed by Qdrant's built-in `qdrant/bm25` model, IDF
+applied at query time; Qdrant 1.15.3 or later); see
+[Hybrid retrieval](docs/jobs-yaml.md#hybrid-retrieval).
 
 A single `_collection_meta` point per collection records the embedding model
 and vector dimension for query-time vectorisation. Its id is
