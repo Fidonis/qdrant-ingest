@@ -12,6 +12,14 @@ based on merged pull requests; this file mirrors the published releases.
 
 <!-- Updated automatically by release-drafter as PRs are merged to `main`. -->
 
+### Added
+- Every embedding request carries the header `x-papaia-data-class` with the
+  data class of the target collection, read from the `data_class` field of
+  its `_collection_meta` record: missing means `internal`, an unknown value
+  means `professional_secret`. A run logs its class at `INFO`. Rewriting the
+  meta record after a run keeps fields the ingester does not own, so a class
+  set by the managing side survives. The point payload is unchanged.
+
 ### Security
 - The image raises `login.defs` and `passwd` to exactly 1:4.17.5-0+deb13u1
   (CVE-2026-135901, CVE-2026-150246). Debian replaced the version pinned

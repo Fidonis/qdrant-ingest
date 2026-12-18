@@ -27,7 +27,7 @@ def docling_engine(engine: EngineHarness) -> Iterator[tuple[EngineHarness, FakeD
         engine.state,
         lambda _connection: engine.writer,
         engine.runner._tika,
-        embedder_factory=lambda _model: engine.embeddings,
+        embedder_factory=lambda _model, _data_class: engine.embeddings,
         sync_fn=lambda _job, _settings: SyncResult(
             ok=True, returncode=0, stderr_tail="", duration_seconds=0.0
         ),

@@ -13,7 +13,7 @@ from catalog.location import resolve_location
 from catalog.secret_store import SecretStore, default_environ
 from config import Settings
 from connections.registry import ConnectionRegistry
-from embed import EmbeddingClient, EmbeddingLimiter, LimitedEmbedder
+from embed import DEFAULT_DATA_CLASS, EmbeddingClient, EmbeddingLimiter, LimitedEmbedder
 from engine import JobRunner, LockingRunner
 from engine.service import JobEngine
 from extract import DoclingClient, TikaClient
@@ -74,20 +74,24 @@ def build_engine(settings: Settings, metrics: Metrics) -> JobEngine:
     # One shared limiter: the embeddings endpoint is a global bottleneck no
     # matter how many jobs run concurrently.
     limiter = EmbeddingLimiter(settings.embed_concurrency, settings.embed_rps)
-    clients: dict[str, EmbeddingClient] = {}
+    # One client per model and data class: the class is a header of the client,
+    # and jobs of different classes run concurrently.
+    clients: dict[tuple[str, str], EmbeddingClient] = {}
 
-    def raw_client(model: str) -> EmbeddingClient:
-        if model not in clients:
-            clients[model] = EmbeddingClient(
+    def raw_client(model: str, data_class: str) -> EmbeddingClient:
+        key = (model, data_class)
+        if key not in clients:
+            clients[key] = EmbeddingClient(
                 settings.embedding_api_url,
                 settings.embedding_api_key,
                 model,
+                data_class=data_class,
                 retries=settings.embed_retries,
             )
-        return clients[model]
+        return clients[key]
 
-    def embedder_for(model: str) -> LimitedEmbedder:
-        return LimitedEmbedder(raw_client(model), limiter)
+    def embedder_for(model: str, data_class: str) -> LimitedEmbedder:
+        return LimitedEmbedder(raw_client(model, data_class), limiter)
 
     runner = JobRunner(
         settings,
@@ -109,7 +113,7 @@ def build_engine(settings: Settings, metrics: Metrics) -> JobEngine:
         dep_probes={
             # ping() only hits GET /models, so any model string works here; the
             # per-job models are what the runs use.
-            "embeddings": lambda: raw_client("_probe").ping(),
+            "embeddings": lambda: raw_client("_probe", DEFAULT_DATA_CLASS).ping(),
             "tika": tika.ping,
             # Reported only where docling is configured; without it no job may
             # select it, so its absence is not a degradation.

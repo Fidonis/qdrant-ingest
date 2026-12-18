@@ -157,6 +157,32 @@ Do not publish the control plane on a public hostname. It is a mutation API
 authenticated by a static token; its threat model is "another container on
 this bridge", not the open internet.
 
+#### Data class on embedding requests
+
+Every embedding request of a run, the dimension probe included, carries the
+header `x-papaia-data-class` with the data class of the target collection. A
+gateway in front of the embeddings endpoint can use it to refuse a model that
+is not cleared for that data. The scale, in ascending order:
+
+`public` < `internal` < `partner_contact` < `personal` < `employee` <
+`confidential` < `special` < `professional_secret`
+
+The class is read once per run from the field `data_class` of the
+collection's `_collection_meta` record. The side that manages the collection
+writes it; the ingester only reads it and keeps it when it rewrites the
+record after a run. There is no job setting and no environment variable for
+it.
+
+| Record | Class sent |
+|---|---|
+| no record, or no `data_class` field | `internal` |
+| one of the eight values above | that value |
+| anything else (unknown name, other case, empty, not a string) | `professional_secret`, and a warning event on the run |
+
+The class of every run is logged at `INFO`:
+`[job-a] run <id> embeds for collection 'col-a' with data class 'internal'`.
+The class is not written into the point payloads.
+
 ## Format coverage
 
 | Class | Formats | Extraction | Chunker |
@@ -199,6 +225,7 @@ a release forces a clean re-embedding on the next run.
 | **docling-serve fails on a document** | with `extraction.fallback: true` (the default) the same file is extracted with Tika and a warning names the reason; with `false` the document becomes `failed_extract`. The run continues either way |
 | **Embeddings endpoint dies mid-run** | the batch is retried `QI_EMBED_RETRIES` times, then the run fails. Committed documents stay; **no sweep, no delete phase**. The next run resumes at the first uncommitted document |
 | **Dimension conflict** | `ensure_collection` raises before any write, naming the existing dimension, the model's dimension, and the way out (`full_scope: collection`) |
+| **Collection declares an unknown data class** | the run embeds with `professional_secret` (fail closed) and records a warning event naming the value; a gateway that does not clear the model for that class rejects the requests, and the run fails like any embedding failure |
 | **Two jobs, one collection, different models** | a validation error at load time, visible under `GET /v1/config`. Second line of defense: `ensure_collection` compares against `_collection_meta` |
 | **rclone auth failure** | non-zero exit ⇒ `status=failed`, `sync_stderr_tail` stored, the scan phase is never entered, **nothing is deleted** |
 | **Tika OOM on a huge PDF** | never reached — `QI_MAX_FILE_BYTES` skips it. For smaller files the forked parser child dies, the server survives, the ingester sees a 5xx, retries twice, and records `failed_extract` for that one document |

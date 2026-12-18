@@ -31,6 +31,7 @@ from embed.client import (
     EmbeddingInputTooLongError,
     EmbeddingUnavailableError,
 )
+from embed.data_class import DATA_CLASS_FIELD, FAIL_CLOSED_DATA_CLASS, resolve_data_class
 from engine.guards import check_vanished_deletion
 from engine.modes import access_sha, job_params_sha, sha256_file, sha256_text
 from engine.progress import DEFAULT_INTERVAL, ProgressFlusher
@@ -74,7 +75,7 @@ class JobRunner:
         state: StateStore,
         writer_factory: Callable[[str], QdrantWriter],
         tika: TikaClient,
-        embedder_factory: Callable[[str], EmbedderProtocol],
+        embedder_factory: Callable[[str, str], EmbedderProtocol],
         sync_fn: SyncFn | None = None,
         progress_interval: float = DEFAULT_INTERVAL,
         clock: Callable[[], float] = time.monotonic,
@@ -93,6 +94,9 @@ class JobRunner:
         # Documents whose access fields a run rewrote without re-embedding,
         # per run id; reported as one event when the scan ends.
         self._access_updates: dict[str, int] = {}
+        # The data class of the target collection, per run id; read once when
+        # the run starts embedding and sent with every embedding request.
+        self._data_classes: dict[str, str] = {}
 
     # ── public entry ─────────────────────────────────────────────────────────
 
@@ -149,6 +153,7 @@ class JobRunner:
             run.error = f"{type(exc).__name__}: {exc}"
             self._state.add_event(run.run_id, "error", run.error)
 
+        self._data_classes.pop(run.run_id, None)
         if run.status == "running":
             run.status = "success"
         if self._docling is not None and job.extraction.engine == "docling":
@@ -216,7 +221,11 @@ class JobRunner:
         # Phase 2: embedding probe and collection preparation.
         assert job.embedding.model is not None  # guaranteed by the loader
         model = job.embedding.model
-        embedder = self._embedder_factory(model)
+        # The class comes from the collection alone, and is known before the
+        # first request: the dimension probe is an embedding request too.
+        data_class = self._data_class(writer, job, run, collection)
+        self._data_classes[run.run_id] = data_class
+        embedder = self._embedder_factory(model, data_class)
         vector_dim = embedder.probe_dimension()
         run.embed_calls += 1
 
@@ -305,6 +314,30 @@ class JobRunner:
 
         if not dry_run:
             writer.upsert_meta(collection, model, vector_dim)
+
+    def _data_class(
+        self, writer: QdrantWriter, job: JobConfig, run: RunRow, collection: str
+    ) -> str:
+        """The data class of the target collection, logged once per run."""
+        meta = writer.read_meta(collection)
+        data_class = resolve_data_class(meta)
+        if data_class == FAIL_CLOSED_DATA_CLASS and meta is not None:
+            raw = meta.get(DATA_CLASS_FIELD)
+            if raw != FAIL_CLOSED_DATA_CLASS:
+                message = (
+                    f"collection '{collection}' declares the unknown data class "
+                    f"{raw!r}; embedding as '{FAIL_CLOSED_DATA_CLASS}'"
+                )
+                log.warning("[%s] %s", job.id, message)
+                self._state.add_event(run.run_id, "warning", message)
+        log.info(
+            "[%s] run %s embeds for collection '%s' with data class '%s'",
+            job.id,
+            run.run_id,
+            collection,
+            data_class,
+        )
+        return data_class
 
     def _warn_unused_rules(
         self, job: JobConfig, run: RunRow, files: Sequence[ScannedFile]
@@ -571,7 +604,7 @@ class JobRunner:
         text_sha: str,
         model: str,
     ) -> bool:
-        embedder = self._embedder_factory(model)
+        embedder = self._embedder_factory(model, self._data_classes[run.run_id])
         batch_size = job.embedding.batch_size or self._settings.embed_batch_size
         try:
             chunks, vectors = self._embed_chunks(embedder, chunks, batch_size, run)

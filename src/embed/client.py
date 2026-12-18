@@ -12,6 +12,8 @@ from typing import Any, Protocol
 
 import httpx
 
+from embed.data_class import DATA_CLASS_HEADER, DEFAULT_DATA_CLASS
+
 
 class EmbeddingUnavailableError(Exception):
     """The embeddings endpoint kept failing; the run must abort."""
@@ -59,6 +61,7 @@ class EmbeddingClient:
         api_key: str,
         model: str,
         *,
+        data_class: str = DEFAULT_DATA_CLASS,
         retries: int = 3,
         retry_delay: float = 5.0,
         timeout: float = 120.0,
@@ -67,11 +70,17 @@ class EmbeddingClient:
     ) -> None:
         self._client = httpx.Client(
             base_url=base_url.rstrip("/"),
-            headers={"Authorization": f"Bearer {api_key}"},
+            # The class of the target collection goes with every request, so
+            # the gateway can refuse a model that is not cleared for the data.
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                DATA_CLASS_HEADER: data_class,
+            },
             timeout=timeout,
             transport=transport,
         )
         self._model = model
+        self._data_class = data_class
         self._retries = max(1, retries)
         self._retry_delay = retry_delay
         self._sleep = sleep
@@ -79,6 +88,10 @@ class EmbeddingClient:
     @property
     def model(self) -> str:
         return self._model
+
+    @property
+    def data_class(self) -> str:
+        return self._data_class
 
     def close(self) -> None:
         self._client.close()
