@@ -23,8 +23,9 @@ tests
 docs
 *.md
 
-# Exclude the orchestration files.
+# Exclude the orchestration files, but keep what the rclone stage COPYs.
 docker
+!docker/rclone-x-net.patch
 .yamllint
 .gitattributes
 .gitignore

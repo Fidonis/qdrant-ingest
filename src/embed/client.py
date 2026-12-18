@@ -5,15 +5,45 @@ Plain httpx — the endpoint contract is one POST route, and the response
 out of order.
 """
 
+import re
 import time
 from collections.abc import Callable
 from typing import Any, Protocol
 
 import httpx
 
+from embed.data_class import DATA_CLASS_HEADER, DEFAULT_DATA_CLASS
+
 
 class EmbeddingUnavailableError(Exception):
     """The embeddings endpoint kept failing; the run must abort."""
+
+
+class EmbeddingInputTooLongError(Exception):
+    """The endpoint rejected an input as longer than the model's context.
+
+    Retrying the same input cannot help, and the endpoint itself is fine: the
+    caller splits the input and tries again instead of aborting the run.
+    """
+
+
+# What OpenAI-compatible servers say about an input above the model's context:
+# llama.cpp/LocalAI ("larger than the max context size"), OpenAI ("maximum
+# context length"), vLLM and others ("too many tokens", "too long").
+_TOO_LONG_RE = re.compile(
+    r"context (size|length|window)|too many tokens|too long|maximum input length",
+    re.IGNORECASE,
+)
+
+
+def _rejects_length(response: httpx.Response) -> bool:
+    if response.status_code < 400:
+        return False
+    try:
+        body = response.text
+    except (UnicodeDecodeError, httpx.ResponseNotRead):
+        return False
+    return bool(_TOO_LONG_RE.search(body))
 
 
 class EmbedderProtocol(Protocol):
@@ -31,6 +61,7 @@ class EmbeddingClient:
         api_key: str,
         model: str,
         *,
+        data_class: str = DEFAULT_DATA_CLASS,
         retries: int = 3,
         retry_delay: float = 5.0,
         timeout: float = 120.0,
@@ -39,11 +70,17 @@ class EmbeddingClient:
     ) -> None:
         self._client = httpx.Client(
             base_url=base_url.rstrip("/"),
-            headers={"Authorization": f"Bearer {api_key}"},
+            # The class of the target collection goes with every request, so
+            # the gateway can refuse a model that is not cleared for the data.
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                DATA_CLASS_HEADER: data_class,
+            },
             timeout=timeout,
             transport=transport,
         )
         self._model = model
+        self._data_class = data_class
         self._retries = max(1, retries)
         self._retry_delay = retry_delay
         self._sleep = sleep
@@ -51,6 +88,10 @@ class EmbeddingClient:
     @property
     def model(self) -> str:
         return self._model
+
+    @property
+    def data_class(self) -> str:
+        return self._data_class
 
     def close(self) -> None:
         self._client.close()
@@ -67,6 +108,10 @@ class EmbeddingClient:
         response = self._client.post(
             "/embeddings", json={"model": self._model, "input": texts}
         )
+        if _rejects_length(response):
+            raise EmbeddingInputTooLongError(
+                f"embeddings endpoint rejected an input as too long ({response.status_code})"
+            )
         response.raise_for_status()
         payload: Any = response.json()
         data = payload.get("data")
@@ -77,7 +122,8 @@ class EmbeddingClient:
         return [list(item["embedding"]) for item in ordered]
 
     def embed_batch(self, texts: list[str]) -> list[list[float]]:
-        """One batch with bounded retries; raises EmbeddingUnavailableError."""
+        """One batch with bounded retries; raises EmbeddingUnavailableError, or
+        EmbeddingInputTooLongError at once when an input exceeds the context."""
         if not texts:
             return []
         last_error: Exception | None = None

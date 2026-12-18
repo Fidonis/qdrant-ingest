@@ -129,14 +129,30 @@ class QdrantWriter:
     # ── meta record ──────────────────────────────────────────────────────────
 
     def upsert_meta(self, collection: str, embedding_model: str, vector_dim: int) -> None:
+        """Write the embedding contract fields of the meta record.
+
+        Fields the ingester does not own, such as ``data_class`` set by the
+        side that manages the collection, are carried over unchanged.
+        """
         self._ensure_meta_collection()
+        point = make_meta_point(collection, embedding_model, vector_dim)
+        existing = self.read_meta(collection)
+        if existing:
+            point.payload = {**existing, **(point.payload or {})}
         self._client.upsert(
             collection_name=self._meta_collection,
-            points=[make_meta_point(collection, embedding_model, vector_dim)],
+            points=[point],
             wait=True,
         )
 
     def read_meta(self, collection: str) -> dict[str, object] | None:
+        """The meta record of ``collection``; None while there is none.
+
+        Read-only: a fresh Qdrant without the meta collection yields None
+        instead of creating it, so a dry run leaves nothing behind.
+        """
+        if self._meta_collection not in self.collection_names():
+            return None
         records = self._client.retrieve(
             collection_name=self._meta_collection,
             ids=[meta_point_id(collection)],

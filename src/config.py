@@ -67,6 +67,17 @@ class Settings(BaseSettings):
     tika_sniff_unknown: bool = False
     min_chars_per_page: int = 100
 
+    # Docling (optional second extractor, selected per job with extraction.engine)
+    #
+    # Empty url = not configured: a job that asks for docling is refused at load.
+    # docling-serve converts layout, tables and reading order to markdown; the
+    # ingester chunks that markdown itself, so no tokenizer is ever downloaded.
+    docling_url: str = ""
+    docling_api_key: str = ""
+    docling_timeout: float = 900.0
+    docling_poll_wait: float = 5.0
+    docling_ocr_languages: str = "de,en"
+
     # Extraction limits and chunking
     max_file_bytes: int = 209_715_200
     sheet_rows: int = 40

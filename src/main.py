@@ -13,10 +13,10 @@ from catalog.location import resolve_location
 from catalog.secret_store import SecretStore, default_environ
 from config import Settings
 from connections.registry import ConnectionRegistry
-from embed import EmbeddingClient, EmbeddingLimiter, LimitedEmbedder
+from embed import DEFAULT_DATA_CLASS, EmbeddingClient, EmbeddingLimiter, LimitedEmbedder
 from engine import JobRunner, LockingRunner
 from engine.service import JobEngine
-from extract import TikaClient
+from extract import DoclingClient, TikaClient
 from mcp_app import OIDCValidator, build_mcp_app
 from sources import sync_job
 from state import StateStore
@@ -59,24 +59,39 @@ def build_engine(settings: Settings, metrics: Metrics) -> JobEngine:
         ocr_language=settings.tika_ocr_language,
         pdf_ocr_strategy=settings.tika_pdf_ocr_strategy,
     )
+    docling = (
+        DoclingClient(
+            settings.docling_url,
+            api_key=settings.docling_api_key,
+            timeout=settings.docling_timeout,
+            poll_wait=settings.docling_poll_wait,
+            ocr_languages=settings.docling_ocr_languages,
+        )
+        if settings.docling_url.strip()
+        else None
+    )
 
     # One shared limiter: the embeddings endpoint is a global bottleneck no
     # matter how many jobs run concurrently.
     limiter = EmbeddingLimiter(settings.embed_concurrency, settings.embed_rps)
-    clients: dict[str, EmbeddingClient] = {}
+    # One client per model and data class: the class is a header of the client,
+    # and jobs of different classes run concurrently.
+    clients: dict[tuple[str, str], EmbeddingClient] = {}
 
-    def raw_client(model: str) -> EmbeddingClient:
-        if model not in clients:
-            clients[model] = EmbeddingClient(
+    def raw_client(model: str, data_class: str) -> EmbeddingClient:
+        key = (model, data_class)
+        if key not in clients:
+            clients[key] = EmbeddingClient(
                 settings.embedding_api_url,
                 settings.embedding_api_key,
                 model,
+                data_class=data_class,
                 retries=settings.embed_retries,
             )
-        return clients[model]
+        return clients[key]
 
-    def embedder_for(model: str) -> LimitedEmbedder:
-        return LimitedEmbedder(raw_client(model), limiter)
+    def embedder_for(model: str, data_class: str) -> LimitedEmbedder:
+        return LimitedEmbedder(raw_client(model, data_class), limiter)
 
     runner = JobRunner(
         settings,
@@ -85,6 +100,7 @@ def build_engine(settings: Settings, metrics: Metrics) -> JobEngine:
         tika,
         embedder_factory=embedder_for,
         sync_fn=functools.partial(sync_job, environ=environ),
+        docling=docling,
     )
     locking = LockingRunner(runner, state, settings.lock_timeout)
     return JobEngine(
@@ -97,8 +113,11 @@ def build_engine(settings: Settings, metrics: Metrics) -> JobEngine:
         dep_probes={
             # ping() only hits GET /models, so any model string works here; the
             # per-job models are what the runs use.
-            "embeddings": lambda: raw_client("_probe").ping(),
+            "embeddings": lambda: raw_client("_probe", DEFAULT_DATA_CLASS).ping(),
             "tika": tika.ping,
+            # Reported only where docling is configured; without it no job may
+            # select it, so its absence is not a degradation.
+            **({"docling": docling.ping} if docling is not None else {}),
         },
         metrics_hook=metrics.record_run,
     )
@@ -131,6 +150,11 @@ def main() -> None:
         level=settings.log_level.upper(),
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+    if logging.getLogger().level > logging.DEBUG:
+        # httpx logs every request URL at INFO. Those URLs carry docling task
+        # ids, which are the only thing guarding a converted document on the
+        # server; keep them out of the log unless DEBUG is asked for.
+        logging.getLogger("httpx").setLevel(logging.WARNING)
     metrics = Metrics()
     engine = build_engine(settings, metrics)
     app = create_app(settings, engine, metrics)

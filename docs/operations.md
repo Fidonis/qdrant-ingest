@@ -81,6 +81,66 @@ configuration (the tesseract engine under `engines`, named in
 count towards the extraction parameters, so changing them re-extracts
 documents either way.
 
+#### Docling (optional)
+
+A job with `extraction.engine: docling` (see [jobs-yaml.md](jobs-yaml.md#extraction))
+sends documents, spreadsheets, presentations, HTML and images to a
+[docling-serve](https://github.com/docling-project/docling-serve) instance
+instead of Tika. docling-serve recognises the layout: reading order, heading
+levels and tables come back as markdown. A chunker for converted markdown then
+splits it at headings and blocks; a long table is cut into groups of whole
+rows, each repeating the table header. Only the conversion of docling-serve is used; its own chunker would
+load a tokenizer from the network and is never called.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `QI_DOCLING_URL` | — | base URL of docling-serve, e.g. `http://docling:5001`; unset = no job may use docling |
+| `QI_DOCLING_API_KEY` | — | sent as `X-Api-Key` when docling-serve sets `DOCLING_SERVE_API_KEY` |
+| `QI_DOCLING_TIMEOUT` | `900` | seconds one document may take, submit to result |
+| `QI_DOCLING_POLL_WAIT` | `5` | seconds each status poll waits on the server |
+| `QI_DOCLING_OCR_LANGUAGES` | `de,en` | OCR languages as BCP-47 tags, comma-separated |
+
+The conversion runs over the asynchronous endpoints of docling-serve, so a
+long PDF on a CPU-only host is not cut off by the server's synchronous wait.
+Pictures are replaced by a placeholder and never sent to a model. Mail stays
+with Tika, which also returns the attachments; markdown, text and data files
+are read directly as before. Tested against docling-serve 1.40.0.
+
+OCR uses the engine docling-serve picks by default (RapidOCR in the CPU image,
+which handles one language and takes the first of `QI_DOCLING_OCR_LANGUAGES`).
+It reads German umlauts and ß correctly. The image ships no German model for
+Tesseract.
+
+After every run that used docling, the ingester asks docling-serve to drop
+results older than `QI_DOCLING_TIMEOUT` + 60 s: the result of a task it gave
+up on would otherwise stay in the server's memory. Below `DEBUG`, request URLs
+are kept out of the log, because a task id is all it takes to fetch a result.
+
+**Running docling-serve.** docling-serve authorises with one static key and
+does not tie a result to the caller who submitted it, so it belongs on a
+network only the ingester can reach, with no published port and no route out.
+Its defaults are made for a shared, interactive service; for this use, set:
+
+| Variable | Value | Why |
+|---|---|---|
+| `DOCLING_SERVE_API_KEY` | generated per installation | the key the ingester sends |
+| `DOCLING_SERVE_ENABLE_UI` | `false` | no browser UI |
+| `DOCLING_SERVE_ENABLE_CALLBACKS` | `false` | defaults to `true`; would let a caller make the server send requests to any address |
+| `DOCLING_SERVE_ENABLE_REMOTE_SERVICES` | `false` | no calls to external model APIs |
+| `DOCLING_SERVE_ALLOW_EXTERNAL_PLUGINS` | `false` | no plugins beyond the image |
+| `DOCLING_SERVE_SINGLE_USE_RESULTS` | `true` | a result is removed once fetched |
+| `DOCLING_SERVE_RESULT_REMOVAL_DELAY` | `30` | seconds until a fetched result is removed (default 300) |
+| `DOCLING_SERVE_MAX_DOCUMENT_TIMEOUT` | `900` | matches `QI_DOCLING_TIMEOUT` (default seven days) |
+| `DOCLING_SERVE_MAX_FILE_SIZE`, `DOCLING_SERVE_MAX_NUM_PAGES` | e.g. `104857600`, `1000` | unlimited by default |
+| `DOCLING_SERVE_ENG_LOC_NUM_WORKERS`, `UVICORN_WORKERS` | `1` | bounded CPU; asynchronous tasks need a single uvicorn worker |
+| `DOCLING_SERVE_SCRATCH_PATH` | a tmpfs mount | uploads never touch a disk or a backup |
+
+Give the container memory, CPU and process limits, so a large PDF cannot
+starve the embedding model on the same host. The CPU image is about 8 GB and
+holds all models it uses (`artifacts_path is set … No model weights will be
+downloaded at runtime` in its log). `tests/functional/docling.compose.yml`
+runs it with exactly this configuration.
+
 ### Security
 
 | Variable | Default | Meaning |
@@ -97,6 +157,32 @@ Do not publish the control plane on a public hostname. It is a mutation API
 authenticated by a static token; its threat model is "another container on
 this bridge", not the open internet.
 
+#### Data class on embedding requests
+
+Every embedding request of a run, the dimension probe included, carries the
+header `x-papaia-data-class` with the data class of the target collection. A
+gateway in front of the embeddings endpoint can use it to refuse a model that
+is not cleared for that data. The scale, in ascending order:
+
+`public` < `internal` < `partner_contact` < `personal` < `employee` <
+`confidential` < `special` < `professional_secret`
+
+The class is read once per run from the field `data_class` of the
+collection's `_collection_meta` record. The side that manages the collection
+writes it; the ingester only reads it and keeps it when it rewrites the
+record after a run. There is no job setting and no environment variable for
+it.
+
+| Record | Class sent |
+|---|---|
+| no record, or no `data_class` field | `internal` |
+| one of the eight values above | that value |
+| anything else (unknown name, other case, empty, not a string) | `professional_secret`, and a warning event on the run |
+
+The class of every run is logged at `INFO`:
+`[job-a] run <id> embeds for collection 'col-a' with data class 'internal'`.
+The class is not written into the point payloads.
+
 ## Format coverage
 
 | Class | Formats | Extraction | Chunker |
@@ -112,6 +198,18 @@ this bridge", not the open internet.
 | image | `.png .jpg .jpeg .tiff` | Tika OCR (`-full` only) | paragraph window |
 | archive | `.zip .tar .7z` | not ingested | — |
 
+With `extraction.engine: docling`, the classes document, spreadsheet
+(`.xlsx .xls .ods`), presentation, web (`.html .htm`) and image are converted
+by docling-serve instead. The markdown it returns is split at headings and
+blocks, and a long table into row groups that repeat its header (chunk
+strategy `auto`). The payload field `extraction` names the extractor of every point:
+`native`, `tika` or `docling`.
+
+`chunking.max_chars` caps every chunk at a number of characters after the
+chunker has run, cutting at paragraph, line or word breaks where it can.
+Word counts alone do not bound the tokens: a spreadsheet row or table line
+without spaces is a single "word" of thousands of characters.
+
 Markdown bypassing Tika is a correctness requirement, not an optimisation:
 Tika's plaintext handler strips the `#` markers, which are the only signal
 the heading-aware chunker has.
@@ -123,8 +221,11 @@ a release forces a clean re-embedding on the next run.
 
 | Scenario | Behaviour |
 |---|---|
+| **A chunk is longer than the model's context** | the endpoint rejects it (llama.cpp and LocalAI answer `larger than the max context size`, OpenAI `maximum context length`). The batch is embedded chunk by chunk, and a rejected chunk is halved and embedded again, at most six times. Only if a piece still does not fit is that one document recorded as `failed_embed`; the run continues. Set `chunking.max_chars` to avoid the extra requests |
+| **docling-serve fails on a document** | with `extraction.fallback: true` (the default) the same file is extracted with Tika and a warning names the reason; with `false` the document becomes `failed_extract`. The run continues either way |
 | **Embeddings endpoint dies mid-run** | the batch is retried `QI_EMBED_RETRIES` times, then the run fails. Committed documents stay; **no sweep, no delete phase**. The next run resumes at the first uncommitted document |
 | **Dimension conflict** | `ensure_collection` raises before any write, naming the existing dimension, the model's dimension, and the way out (`full_scope: collection`) |
+| **Collection declares an unknown data class** | the run embeds with `professional_secret` (fail closed) and records a warning event naming the value; a gateway that does not clear the model for that class rejects the requests, and the run fails like any embedding failure |
 | **Two jobs, one collection, different models** | a validation error at load time, visible under `GET /v1/config`. Second line of defense: `ensure_collection` compares against `_collection_meta` |
 | **rclone auth failure** | non-zero exit ⇒ `status=failed`, `sync_stderr_tail` stored, the scan phase is never entered, **nothing is deleted** |
 | **Tika OOM on a huge PDF** | never reached — `QI_MAX_FILE_BYTES` skips it. For smaller files the forked parser child dies, the server survives, the ingester sees a 5xx, retries twice, and records `failed_extract` for that one document |
