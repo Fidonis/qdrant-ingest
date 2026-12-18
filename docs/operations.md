@@ -44,6 +44,27 @@ The compose file reads two more variables that the service never sees:
 `QI_CONFIG_DIR` (default `./config`) is the host directory mounted at `/config`,
 and `QI_TIKA_HEAP` (default `2g`) sizes the Tika sidecar's Java heap.
 
+### Connection registry
+
+Needed only for `${connect:<account>}` references in `jobs.yaml` (see
+[jobs-yaml.md](jobs-yaml.md#from-a-connection-registry)).
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `QI_CONNECT_URL` | — | base URL of papaia Connect; unset means no registry |
+| `QI_CONNECT_TOKEN_URL` | — | token endpoint of the identity provider (client credentials) |
+| `QI_CONNECT_CLIENT_ID` | `svc-rag-ingest` | the service account the accounts belong to |
+| `QI_CONNECT_CLIENT_SECRET` | — | its client secret |
+| `QI_CONNECT_SERVICE` | `rag` | the service the registry maps that client to |
+| `QI_CONNECT_CA_FILE` | — | CA bundle for the registry and the token endpoint, if not public |
+| `QI_CONNECT_CLIENT_CERT` / `QI_CONNECT_CLIENT_KEY` | — | client certificate when the registry requires mutual TLS |
+| `QI_CONNECT_TIMEOUT` | `15` | seconds per request |
+
+The token must carry the registry's audience (`papaia-connect`); the
+identity provider's client sets that. With `QI_CONNECT_URL` set but the token
+endpoint or secret missing, the service starts without a registry and logs
+why.
+
 ### Throughput and limits
 
 | Variable | Default | Meaning |

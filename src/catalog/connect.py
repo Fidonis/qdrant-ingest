@@ -27,6 +27,7 @@ from collections.abc import Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Protocol
+from urllib.parse import urlsplit
 
 CONNECT_PREFIX = "connect:"
 
@@ -37,7 +38,8 @@ _ACCOUNT_RE = re.compile(rf"^{ACCOUNT_PATTERN}$")
 VALUE_NAMES: dict[str, str] = {
     "password": "password",
     "key_file": "private_key",
-    "access_key_id": "access_key_id",
+    # The registry keeps an S3 access key id as the account's username.
+    "access_key_id": "username",
     "secret_access_key": "secret_access_key",
     "service_account_json": "service_account_json",
     "token": "token",
@@ -66,6 +68,9 @@ class RegistryCredential:
 
     username: str = ""
     values: Mapping[str, str] = field(default_factory=dict, repr=False)
+    # Where the registry says the credential belongs; empty when it does not say.
+    host: str = ""
+    protocol: str = ""
 
 
 class CredentialRegistry(Protocol):
@@ -100,8 +105,9 @@ class SourceSecrets:
     values: dict[str, str] = field(default_factory=dict, repr=False)
     # Fields whose value came from the registry and must therefore stay off disk.
     from_registry: set[str] = field(default_factory=set)
-    # The username of the registry account, when one field came from it.
-    username: str = ""
+    # The username of the registry account, when one field came from it. Kept
+    # out of repr as well: for S3 it is the access key id.
+    username: str = field(default="", repr=False)
 
 
 def resolve_source_secrets(
@@ -110,12 +116,15 @@ def resolve_source_secrets(
     registry: CredentialRegistry | None,
     *,
     correlation_id: str,
+    host: str = "",
 ) -> SourceSecrets:
     """Resolve every secret field of a source: environment, store or registry.
 
     ``secret_refs`` maps field name to the stored reference, as
     ``_SourceBase.secret_env_names()`` returns it. Each registry account is
-    fetched once, however many fields name it.
+    fetched once, however many fields name it. ``host`` is the host the
+    source connects to: a credential the registry binds to another host is
+    refused, so an edited catalog cannot send it elsewhere.
     """
     from catalog.secrets import resolve_secret  # local: secrets imports this module
 
@@ -134,8 +143,17 @@ def resolve_source_secrets(
         if account not in fetched:
             fetched[account] = registry.fetch(account, correlation_id=correlation_id)
         credential = fetched[account]
+        if host and credential.host and credential.host.lower() != host.lower():
+            raise RegistryError(
+                f"registry account '{account}' belongs to host '{credential.host}', "
+                f"not to '{host}'"
+            )
         value_name = VALUE_NAMES.get(field_name, field_name)
-        value = credential.values.get(value_name)
+        value = (
+            credential.username
+            if value_name == "username"
+            else credential.values.get(value_name)
+        )
         if not value:
             raise RegistryError(
                 f"registry account '{account}' has no value '{value_name}' for field "
@@ -147,3 +165,15 @@ def resolve_source_secrets(
             secrets.username = credential.username
     return secrets
 
+
+
+def source_host(source: object) -> str:
+    """The host a source connects to, when it has one."""
+    host = getattr(source, "host", None)
+    if isinstance(host, str) and host:
+        return host
+    for attribute in ("url", "endpoint"):
+        value = getattr(source, attribute, None)
+        if isinstance(value, str) and value:
+            return urlsplit(value if "//" in value else f"//{value}").hostname or ""
+    return ""

@@ -106,9 +106,8 @@ def test_with_a_registry_a_reference_needs_no_environment(tmp_path: Path) -> Non
 def test_each_account_is_fetched_once_with_the_correlation_id() -> None:
     registry = FakeRegistry(
         {
-            "s3-acct": RegistryCredential(
-                "", {"access_key_id": "AKIA", "secret_access_key": "SECRET"}
-            )
+            # The registry keeps the access key id as the username.
+            "s3-acct": RegistryCredential("AKIA", {"secret_access_key": "SECRET"})
         }
     )
     secrets = resolve_source_secrets(

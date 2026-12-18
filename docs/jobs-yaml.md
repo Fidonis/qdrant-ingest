@@ -107,13 +107,21 @@ source:
 - A refused, unknown or unreachable account fails the run before anything is
   synced, with the account and the registry's reason in the run's error
   (`connection registry: registry refused account 'svc-rag-ingest': ...`).
-- The registry is reached through a small client interface
-  (`catalog.connect.CredentialRegistry`: `fetch(account, correlation_id)`
-  returns the account's username and named values). An installation without a
-  registry client keeps using the environment and the store above, and a job
-  that references the registry there is a load error. `/health` lists
-  `connect_registry` under `features` when a client is configured, and
-  `GET /v1/sources` shows `origin: connect` for such a credential.
+- A credential is bound to the host the registry names for it: a source
+  that connects elsewhere is refused (`registry account 'x' belongs to host
+  ...`), so an edited catalog cannot send it to another server.
+- An S3 access key id is the account's username; `secret_access_key` is its
+  value of that name.
+- The registry is papaia Connect. The ingester reads the company accounts
+  its own service account owns (`POST /api/v1/use/own`) with a token of that
+  service account, and opens the hand-over, sealed to a key made for the one
+  call (HPKE with ML-KEM-1024 and P-384), in memory. The settings are
+  `QI_CONNECT_*`, see [operations.md](operations.md#connection-registry).
+  Without `QI_CONNECT_URL` there is no registry: the environment and the
+  store above serve every credential, and a job that references the registry
+  is a load error. `/health` lists `connect_registry` under `features` when
+  the registry is configured, and `GET /v1/sources` shows `origin: connect`
+  for such a credential.
 
 ## Top-level structure
 

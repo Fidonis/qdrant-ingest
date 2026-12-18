@@ -26,7 +26,12 @@ from urllib.parse import quote, unquote, urlsplit
 
 import httpx
 
-from catalog.connect import CORRELATION_ID, CredentialRegistry, resolve_source_secrets
+from catalog.connect import (
+    CORRELATION_ID,
+    CredentialRegistry,
+    resolve_source_secrets,
+    source_host,
+)
 from catalog.schema import JobConfig, WebdavSource, nextcloud_location
 from rights.model import AclEntry, DerivedRights, Grant, GroupFolder, Share, derive_rights
 
@@ -309,6 +314,7 @@ def derive_job_rights(
         environ,
         registry,
         correlation_id=CORRELATION_ID.get() or job.id,
+        host=source_host(source),
     )
     password = secrets.values.get("password", "")
     login = source.user or secrets.username or user

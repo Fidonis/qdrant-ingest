@@ -21,6 +21,7 @@ from catalog.connect import (
     CredentialRegistry,
     SourceSecrets,
     resolve_source_secrets,
+    source_host,
 )
 from catalog.schema import (
     AzureBlobSource,
@@ -355,6 +356,7 @@ def sync_job(
         env,
         registry,
         correlation_id=CORRELATION_ID.get() or job.id,
+        host=source_host(job.source),
     )
     config = build_remote(job.source, env, obscure, secrets)
     conf_path = Path(settings.state_dir) / f"rclone-{job.id}.conf"

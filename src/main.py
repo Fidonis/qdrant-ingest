@@ -10,6 +10,7 @@ from fastapi import FastAPI
 from api.metrics import Metrics
 from api.rest import create_app as create_rest_app
 from catalog.connect import CredentialRegistry
+from catalog.connect_http import ClientCredentialsToken, ConnectHttpRegistry
 from catalog.location import resolve_location
 from catalog.secret_store import SecretStore, default_environ
 from config import Settings
@@ -44,6 +45,40 @@ def resolve_catalog_setting(settings: Settings) -> Settings:
     return settings
 
 
+def build_credential_registry(settings: Settings) -> CredentialRegistry | None:
+    """The registry client the settings describe, or None without one."""
+    if not settings.connect_url:
+        return None
+    if not settings.connect_token_url or not settings.connect_client_secret:
+        log.error(
+            "QI_CONNECT_URL is set, but QI_CONNECT_TOKEN_URL or QI_CONNECT_CLIENT_SECRET "
+            "is not; jobs that reference the connection registry stay invalid"
+        )
+        return None
+    verify: bool | str = settings.connect_ca_file or True
+    cert = (
+        (settings.connect_client_cert, settings.connect_client_key)
+        if settings.connect_client_cert and settings.connect_client_key
+        else None
+    )
+    token = ClientCredentialsToken(
+        settings.connect_token_url,
+        settings.connect_client_id,
+        settings.connect_client_secret,
+        timeout=settings.connect_timeout,
+        verify=verify,
+    )
+    return ConnectHttpRegistry(
+        settings.connect_url,
+        token,
+        service=settings.connect_service,
+        service_account=settings.connect_client_id,
+        timeout=settings.connect_timeout,
+        verify=verify,
+        cert=cert,
+    )
+
+
 def build_engine(
     settings: Settings,
     metrics: Metrics,
@@ -51,8 +86,8 @@ def build_engine(
 ) -> JobEngine:
     """Wire the engine.
 
-    ``credential_registry`` answers ``${connect:<account>}`` references. This
-    build ships no client of its own, so without one such references are load
+    ``credential_registry`` answers ``${connect:<account>}`` references (see
+    :func:`build_credential_registry`); without one such references are load
     errors and the local store serves every credential.
     """
     state = StateStore(Path(settings.state_dir) / "ingest.db")
@@ -148,7 +183,7 @@ def main() -> None:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
     metrics = Metrics()
-    engine = build_engine(settings, metrics)
+    engine = build_engine(settings, metrics, build_credential_registry(settings))
     app = create_app(settings, engine, metrics)
     engine.startup()
     try:
