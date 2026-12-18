@@ -88,8 +88,9 @@ class RemoteConfig:
 
 
 def _env_option(label: str, option: str) -> str:
-    # rclone's own mapping of a remote option to its variable: upper case, '-' as '_'.
-    return "RCLONE_CONFIG_" + f"{label}_{option}".upper().replace("-", "_")
+    # rclone's ConfigToEnv: the remote name upper-cased as it is (a '-' stays),
+    # the option name with '-' as '_'.
+    return "RCLONE_CONFIG_" + f"{label}_{option.replace('-', '_')}".upper()
 
 
 def build_remote_config(

@@ -17,7 +17,7 @@ from typing import Any
 from catalog import LoadResult, load_catalog, load_catalog_bytes
 from catalog.connect import CredentialRegistry
 from catalog.named_sources import NamedSource
-from catalog.schema import JobConfig, LocalSource
+from catalog.schema import JobConfig, LocalSource, WebdavSource
 from catalog.secret_store import SecretStore
 from catalog.secrets import describe_secret_ref
 from config import APP_VERSION, Settings
@@ -403,6 +403,13 @@ class JobEngine:
             alias = "pass" if field_name == "password" else field_name
             if source.get(alias) is not None:
                 source[alias] = "***"
+        # Fields added after 1.2 stay out while they hold their default, so a
+        # client that compares or saves the detail sees what it saw before.
+        if isinstance(job.source, WebdavSource):
+            if source.get("rights") is None:
+                source.pop("rights", None)
+            if source.get("path") == "":
+                source.pop("path", None)
         if job.source_ref is None:
             config.pop("source_ref", None)
         else:

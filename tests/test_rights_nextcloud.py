@@ -49,6 +49,8 @@ def test_a_group_folder_grants_its_mapped_groups() -> None:
 def test_an_unmapped_group_makes_the_folder_readable_by_nobody() -> None:
     rights = _derive(folders=[GroupFolder("Team", {"nc-hr": 31, "nc-unknown": 1})])
     assert rights.rules["Team"] == Grant()
+    assert rights.unmapped_groups == ["nc-unknown"]
+    assert rights.nextcloud_groups == ["nc-hr", "nc-unknown"]
     [warning] = rights.warnings
     assert "nc-unknown" in warning and "readable by nobody" in warning
 
@@ -230,6 +232,20 @@ def test_the_reader_only_reads(tmp_path: Path) -> None:
     assert rights.grant_for("Board/minutes.md") == Grant(("bob",), ("/board",))
 
 
+def test_a_user_id_with_escaped_characters_keeps_every_rule() -> None:
+    cloud = _cloud()
+    cloud.user = "svc@example.com"
+    cloud.folders[0]["acl"] = True
+    cloud.acl = {"Team/Board": [("group", "nc-hr", 1, 0), ("group", "nc-board", 1, 1)]}
+    rights = derive_job_rights(
+        _job(source={"url": "https://cloud.test/remote.php/dav/files/svc%40example.com"}),
+        ["Board/x.md"],
+        environ={"QI_SECRET_NC": "pw"},
+        transport=cloud.transport(),
+    )
+    assert rights.grant_for("Board/x.md") == Grant((), ("/board",))
+
+
 def test_a_folder_list_without_groups_is_an_error() -> None:
     cloud = _cloud()
     for folder in cloud.folders:
@@ -313,6 +329,7 @@ def test_removing_a_group_removes_its_hits_after_the_next_run(
     assert rows["policy.md"] == access_sha({"acl_users": [], "acl_groups": ["/hr"]})
     stored = engine.state.get_job_rights("team")
     assert stored is not None and stored["run_id"] == second.run_id
+    assert stored["nextcloud_groups"] == ["nc-hr"] and stored["unmapped_groups"] == []
     assert stored["folders"] == [{"prefix": "Board/minutes.md", "users": ["bob"],
                                   "groups": ["/hr"]}]
 

@@ -90,6 +90,10 @@ class DerivedRights:
     root: Grant
     rules: dict[str, Grant] = field(default_factory=dict)
     warnings: list[str] = field(default_factory=list)
+    # Every Nextcloud group that grants reading somewhere below the root, and
+    # those of them group_map does not translate.
+    nextcloud_groups: list[str] = field(default_factory=list)
+    unmapped_groups: list[str] = field(default_factory=list)
 
     def grant_for(self, rel_path: str) -> Grant:
         path = unicodedata.normalize("NFC", rel_path)
@@ -120,6 +124,8 @@ class DerivedRights:
                 {"prefix": prefix, **self.rules[prefix].as_dict()} for prefix in sorted(self.rules)
             ],
             "warnings": list(self.warnings),
+            "nextcloud_groups": list(self.nextcloud_groups),
+            "unmapped_groups": list(self.unmapped_groups),
         }
 
 
@@ -242,6 +248,7 @@ def derive_rights(
     ]
     rules_by_path = {_norm(path): entries for path, entries in acl_rules.items()}
     warn = _Warnings()
+    seen_groups: set[str] = set()
 
     for share in share_list:
         kind = _SHARE_KINDS.get(share.share_type)
@@ -273,6 +280,7 @@ def derive_rights(
                 users.add(share.share_with)
             elif share.share_type == SHARE_GROUP:
                 nc_groups.add(share.share_with)
+        seen_groups.update(nc_groups)
         unmapped = sorted(group for group in nc_groups if group not in group_map)
         if unmapped:
             warn.add(
@@ -288,4 +296,6 @@ def derive_rights(
         relative = path[len(root) :].strip("/") if root else path
         result.rules[relative] = grant_at(path)
     result.warnings = warn.items
+    result.nextcloud_groups = sorted(seen_groups)
+    result.unmapped_groups = sorted(group for group in seen_groups if group not in group_map)
     return result

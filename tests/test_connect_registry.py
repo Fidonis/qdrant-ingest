@@ -2,6 +2,7 @@
 
 import functools
 import logging
+import shutil
 import stat
 from pathlib import Path
 from typing import Any
@@ -16,7 +17,7 @@ from catalog.schema import JobConfig, WebdavSource
 from config import Settings
 from engine import JobRunner
 from extract import TikaClient
-from sources.rclone import build_remote, sync_job
+from sources.rclone import _env_option, build_remote, execute_sync, sync_job
 
 from conftest import EngineHarness
 from fakes.registry import FakeRegistry
@@ -243,3 +244,45 @@ def test_a_refused_account_fails_the_run_with_a_clear_message(
     )
     assert run.sync_status is None
     assert engine.qdrant.payloads("col-a") == []
+
+
+def test_the_variable_names_follow_rclone_for_hyphenated_labels() -> None:
+    source = _job(label="hr-policies").source
+    secrets = resolve_source_secrets(
+        source.secret_env_names(), {}, _registry(), correlation_id="r"
+    )
+    config = build_remote(source, {}, lambda value: value, secrets)
+    # rclone upper-cases the remote name as it is and keeps its '-'.
+    assert set(config.env) == {
+        "RCLONE_CONFIG_HR-POLICIES_PASS",
+        "RCLONE_CONFIG_HR-POLICIES_USER",
+    }
+
+
+@pytest.mark.skipif(shutil.which("rclone") is None, reason="rclone binary not on PATH")
+def test_real_rclone_reads_an_option_of_a_hyphenated_remote_from_the_environment(
+    tmp_path: Path,
+) -> None:
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "a.md").write_text("alpha", encoding="utf-8")
+    job = JobConfig.model_validate(
+        {
+            "id": "hr-policies",
+            "source": {"type": "local", "label": "hr-policies", "path": "/data/local/x"},
+            "target": {"collection": "c", "connection": TEST_CONNECTION},
+            "mode": "upsert",
+        }
+    )
+    result = execute_sync(
+        "rclone",
+        "[hr-policies]\ntype = alias\n",  # the remote's target only in the environment
+        tmp_path / "state" / "rclone.conf",
+        "hr-policies:",
+        tmp_path / "dest",
+        job,
+        timeout_seconds=120.0,
+        extra_env={_env_option("hr-policies", "remote"): str(src)},
+    )
+    assert result.ok, result.stderr_tail
+    assert (tmp_path / "dest" / "a.md").read_text(encoding="utf-8") == "alpha"

@@ -92,8 +92,9 @@ source:
   pass: ${connect:svc-rag-ingest}
 ```
 
-- The account is fetched at the start of every run with the ingester's own
-  service identity, once per account, and kept in memory only. The run id
+- The account is fetched at every run with the ingester's own service
+  identity, for the sync (and once more when the source derives its rights
+  from Nextcloud), and kept in memory only. The run id
   travels with the request, so the registry's audit entry of the read leads
   back to the run.
 - The value never reaches `jobs.yaml`, `rclone.conf`, the state database, a
@@ -276,6 +277,11 @@ From that it writes `acl_users` and `acl_groups` per folder, exactly as
 
 Requirements and limits:
 
+- Shares made by other users are listed only where the service user may
+  share the folder itself (in a group folder: one of its groups has the
+  share permission, or the folder uses advanced permissions it manages);
+  otherwise Nextcloud lists only the shares the service user made. Missed
+  shares make the rights narrower than in Nextcloud, never wider.
 - The service user needs group folder administration rights (an
   administrator, or delegated administration of the group folders app);
   otherwise Nextcloud lists the folders without their groups and the run

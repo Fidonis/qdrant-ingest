@@ -1,6 +1,6 @@
 """A catalog written for 1.2 loads unchanged and keeps every hash it had.
 
-The values below were computed on releases/1.2.0. Named sources, the rights
+The values below were computed at cfdca83 on releases/1.2.0. Named sources, the rights
 provider and registry references are additions; a job that uses none of them
 must neither be re-embedded (params_sha) nor have its rights rewritten
 (access_sha), and its rclone remote must stay byte for byte the same.
@@ -52,7 +52,7 @@ jobs:
 
 ENV = {"QI_SECRET_NEXTCLOUD_APP_PASSWORD": "app-password"}
 
-# Pinned on releases/1.2.0.
+# Pinned at cfdca83 (releases/1.2.0 before the docling extraction landed).
 PARAMS_SHA = {
     "hr-policies": "abd0d09248e25863c2040a7da8e0858b75ff4064929e3e93d1661e25af72c08f",
     "ops-runbooks": "ae1b173abe52c6c85e1dc3ea365f5e51820035fbfcd01d98d6c2c65f74ceb509",

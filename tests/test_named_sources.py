@@ -239,6 +239,17 @@ def test_rest_job_detail_shows_the_reference(api: ApiHarness) -> None:
     assert config["resolved_source"]["pass"] == "***"
     assert config["resolved_source"]["label"] == "hr"
     assert "source_ref" not in config
+    inline = {**CLOUD, "pass": "${env:QI_SECRET_WEBDAV}", "label": "inline"}
+    inline.pop("name")
+    _write(api, [], _job("dav", inline))
+    dav = api.client.get("/v1/jobs/dav", headers=AUTH).json()["config"]
+    # What 1.2 returned for an inline webdav source, no new keys.
+    assert set(dav["source"]) == {"type", "label", "url", "vendor", "user", "pass", "rclone_flags"}
+    _write(
+        api,
+        [],
+        _job("local", {"type": "local", "label": "l", "path": str(api.env.docs_dir)}),
+    )
     local = api.client.get("/v1/jobs/local", headers=AUTH).json()["config"]
     assert local["source"]["type"] == "local"
     assert "source_ref" not in local and "resolved_source" not in local

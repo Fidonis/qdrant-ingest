@@ -18,6 +18,7 @@ Three sources, all read with the source's own credentials:
 Only GET and PROPFIND are ever sent.
 """
 
+import unicodedata
 import xml.etree.ElementTree as ET
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
@@ -62,7 +63,10 @@ class NextcloudReader:
         # with; they differ when the account logs in with an e-mail address.
         self._base = base_url.rstrip("/")
         self._user = user
-        self._dav_root = f"{urlsplit(self._base).path}/remote.php/dav/files/{quote(user)}"
+        # Compared with decoded hrefs, so kept decoded and in composed form.
+        self._dav_root = unicodedata.normalize(
+            "NFC", f"{unquote(urlsplit(self._base).path)}/remote.php/dav/files/{user}"
+        )
         self._client = httpx.Client(
             auth=(login or user, password),
             timeout=timeout,
@@ -147,8 +151,13 @@ class NextcloudReader:
         rules: dict[str, list[AclEntry]] = {}
         manageable = True
         for item in tree.iter(f"{_DAV}response"):
-            href = unquote(item.findtext(f"{_DAV}href", default=""))
-            rel = href.split(self._dav_root, 1)[-1].strip("/") if self._dav_root in href else ""
+            href = unicodedata.normalize(
+                "NFC", unquote(urlsplit(item.findtext(f"{_DAV}href", default="")).path)
+            )
+            if href.rstrip("/") != self._dav_root and not href.startswith(self._dav_root + "/"):
+                # A rule that cannot be placed must not be dropped silently.
+                raise RightsError(f"PROPFIND answered for a path outside the user's files: {href}")
+            rel = href[len(self._dav_root) :].strip("/")
             enabled = can_manage = False
             entries: list[AclEntry] = []
             for propstat in item.iter(f"{_DAV}propstat"):
