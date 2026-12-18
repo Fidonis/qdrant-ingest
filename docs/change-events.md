@@ -54,13 +54,13 @@ One delivery is one structured CloudEvent:
   "id": "added-3f0c9e5b1d0a4c7e8b6f2a9d1c3e5f70",
   "source": "urn:papaia:addon:rag-documents",
   "type": "document.added",
-  "subject": "webdav://contracts/2026/framework-agreement.pdf",
+  "subject": "5d0f6c2e-8a41-5b7e-9c3d-1f2a4b6c8e90",
   "time": "2026-12-18T10:15:02.118Z",
   "datacontenttype": "application/json",
   "data": {
     "job": "contracts",
     "collection": "contracts",
-    "source": "webdav://contracts/2026/framework-agreement.pdf",
+    "document_id": "5d0f6c2e-8a41-5b7e-9c3d-1f2a4b6c8e90",
     "content_sha256": "9b74c9897bac770ffc029102a200c5de…",
     "run_id": "0b1e8f2c-5a7d-4d0e-9a51-6f3c2b8e7d14"
   }
@@ -70,7 +70,7 @@ One delivery is one structured CloudEvent:
 | Field | Meaning |
 |---|---|
 | `id` | stable for one change: the same on every attempt, so the receiver removes repeats by it |
-| `subject`, `data.source` | the document's `source`, the value every point of it carries in the payload |
+| `subject`, `data.document_id` | the opaque document id: the point id of the document's first chunk (see below) |
 | `data.job`, `data.collection` | the job that wrote it and the collection it lives in |
 | `data.content_sha256` | the hash of the file's bytes; for `removed` the last announced one |
 | `data.run_id` | the run that made the change; `null` for a removal through the block list |
@@ -78,18 +78,27 @@ One delivery is one structured CloudEvent:
 ### Ids only
 
 An event carries identifiers, never content: no title, no text, no author, no
-file name or path of its own. Titles and text can contain personal or
-confidential data, and an event that carried them would have to be classified
-like the documents themselves, so that no workflow below that class could
-receive it. A consumer that needs more reads it from the collection, filtered on
-`source`, with its own identity and rights.
+path and no file name. Titles, text and paths (a folder or file name can name a
+person) can contain personal or confidential data, and an event that carried
+them would have to be classified like the documents themselves, so that no
+workflow below that class could receive it.
 
-The one field that can carry personal data is the `source`: it embeds the
-file's relative path (`source_template`), and a folder or file name can name a
-person. It stays, because it is the document's identity in the collection and
-the only key a consumer can look the document up by. A deployment whose paths
-are themselves sensitive should keep events off for such jobs' collections or
-choose a `source_template` and folder layout without names.
+The document is named by `document_id`, the Qdrant point id of its first chunk
+(chunk 0). It is a UUID derived from the job and the document's `source`, so it
+is stable for as long as the document keeps its path, but it reveals neither.
+A consumer resolves it with its own identity and rights:
+
+1. fetch the point by id from `data.collection` (any read path that retrieves a
+   point by id and enforces the reader's access, such as a `get_document` or
+   `read_document` tool over the collection);
+2. its payload carries `source`, `title`, `rel_path` and the rest; every chunk
+   of the document shares that `source`, so filtering on it (and
+   `ingest_job` = `data.job`) yields the whole document.
+
+A reader without access to the document finds nothing, exactly as in a search.
+For `document.removed` the point is already gone; a consumer matches the id
+against what it kept from the earlier `added` or `updated` event. A renamed or
+moved file is a removal and an addition under a new id.
 
 ## Delivery
 

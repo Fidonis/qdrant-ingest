@@ -9,7 +9,7 @@ from typing import Any
 import httpx
 
 from config import Settings
-from engine.changes import ChangeRecorder, ChangeTarget, load_target
+from engine.changes import ChangeRecorder, ChangeTarget, document_id, load_target
 from engine.delivery import ChangeDelivery
 
 from conftest import AUTH, ApiHarness, EngineHarness
@@ -35,8 +35,12 @@ def _outbox(engine: EngineHarness) -> list[dict[str, Any]]:
     return [json.loads(row["body"]) for row in rows]
 
 
+def _doc(name: str) -> str:
+    return document_id("job-a", f"local://docs/{name}")
+
+
 def _types(engine: EngineHarness) -> list[tuple[str, str]]:
-    return sorted((event["type"], event["data"]["source"]) for event in _outbox(engine))
+    return sorted((event["type"], event["data"]["document_id"]) for event in _outbox(engine))
 
 
 def _clear(engine: EngineHarness) -> None:
@@ -55,22 +59,26 @@ def test_a_run_that_adds_two_files_emits_two_id_only_events(engine: EngineHarnes
     run = engine.runner.run_job(engine.local_job(), "manual_rest")
 
     events = _outbox(engine)
-    assert sorted(event["data"]["source"] for event in events) == [
-        "local://docs/a.md",
-        "local://docs/b.md",
-    ]
-    event = next(e for e in events if e["data"]["source"] == "local://docs/a.md")
+    assert sorted(event["data"]["document_id"] for event in events) == sorted(
+        [_doc("a.md"), _doc("b.md")]
+    )
+    event = next(e for e in events if e["data"]["document_id"] == _doc("a.md"))
     assert event["specversion"] == "1.0"
     assert event["type"] == "document.added"
     assert event["source"] == "urn:papaia:addon:rag-documents"
-    assert event["subject"] == "local://docs/a.md"
-    assert set(event["data"]) == {"job", "collection", "source", "content_sha256", "run_id"}
+    assert event["subject"] == _doc("a.md")
+    assert set(event["data"]) == {"job", "collection", "document_id", "content_sha256", "run_id"}
     assert event["data"]["job"] == "job-a"
     assert event["data"]["collection"] == "col-a"
     assert event["data"]["run_id"] == run.run_id
     assert len(event["data"]["content_sha256"]) == 64
     text = json.dumps(events)
     assert "Secret title" not in text and "Confidential" not in text
+    assert "a.md" not in text and "docs" not in text
+    # The id resolves to the document's first chunk, with the reader's own rights.
+    first = engine.qdrant.retrieve("col-a", [event["data"]["document_id"]], with_payload=True)
+    assert first[0].payload is not None
+    assert first[0].payload["source"] == "local://docs/a.md"
 
 
 def test_changes_updates_and_removals_are_told_apart(engine: EngineHarness) -> None:
@@ -91,8 +99,7 @@ def test_changes_updates_and_removals_are_told_apart(engine: EngineHarness) -> N
     engine.runner.run_job(job, "manual_rest")
 
     assert _types(engine) == [
-        ("document.removed", "local://docs/b.md"),
-        ("document.updated", "local://docs/a.md"),
+        *sorted([("document.removed", _doc("b.md")), ("document.updated", _doc("a.md"))]),
     ]
 
 
@@ -124,7 +131,7 @@ def test_a_full_run_announces_what_its_sweep_removed(engine: EngineHarness) -> N
     gone.unlink()
     engine.runner.run_job(engine.local_job(mode="full"), "manual_rest")
 
-    assert _types(engine) == [("document.removed", "local://docs/b.md")]
+    assert _types(engine) == [("document.removed", _doc("b.md"))]
 
 
 def test_dry_runs_and_pending_documents_emit_nothing(engine: EngineHarness) -> None:
@@ -148,7 +155,7 @@ def test_documents_indexed_before_events_were_on_are_updated_not_added(
     path.write_text("# A\n\nTwo, and longer.", encoding="utf-8")
     engine.runner.run_job(engine.local_job(), "manual_rest")
 
-    assert _types(engine) == [("document.updated", "local://docs/a.md")]
+    assert _types(engine) == [("document.updated", _doc("a.md"))]
 
 
 def test_settings_that_cannot_be_used_switch_events_off() -> None:

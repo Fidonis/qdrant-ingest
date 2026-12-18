@@ -8,10 +8,10 @@ types, each version 1 of its payload:
 - ``document.updated`` it was re-indexed with other content (another file hash),
 - ``document.removed`` its points were deleted.
 
-Events carry identifiers only: the job, the collection, the document's
-``source``, its content hash and the run. No title, no text, no author, no path
-other than the one the ``source`` itself contains. A consumer reads what it
-needs from the collection, with its own rights.
+Events carry identifiers only: the job, the collection, an opaque document id,
+the content hash and the run. No title, no text, no author, no path or file
+name. The document id is the point id of the document's first chunk; a consumer
+fetches that point with its own rights and reads what it needs from there.
 
 What does not change what is searchable emits nothing: a touched file, a file
 whose text stayed the same, a rights update, a full re-index of unchanged
@@ -32,6 +32,7 @@ from urllib.parse import urlsplit
 from catalog.schema import JobConfig
 from config import Settings
 from state import StateStore
+from store import point_id
 
 log = logging.getLogger("engine.changes")
 
@@ -109,6 +110,16 @@ def _event_id(event_type: str, run_id: str | None, source: str) -> str:
     return f"{event_type.rsplit('.', 1)[-1]}-{digest[:32]}"
 
 
+def document_id(job_id: str, source: str) -> str:
+    """The opaque id an event names a document by: the point id of its first chunk.
+
+    Stable as long as the document keeps its ``source``, and resolvable by anyone
+    who may read the collection: the point carries ``source``, ``title`` and the
+    rest of the payload, and every chunk of the document shares that ``source``.
+    """
+    return point_id(job_id, source, 0)
+
+
 def cloud_event(
     target: ChangeTarget,
     event_type: ChangeType,
@@ -125,13 +136,13 @@ def cloud_event(
         "id": _event_id(event_type, run_id, source),
         "source": target.source,
         "type": event_type,
-        "subject": source,
+        "subject": document_id(job.id, source),
         "time": moment.strftime("%Y-%m-%dT%H:%M:%S.") + f"{moment.microsecond // 1000:03d}Z",
         "datacontenttype": "application/json",
         "data": {
             "job": job.id,
             "collection": job.target.collection,
-            "source": source,
+            "document_id": document_id(job.id, source),
             "content_sha256": content_sha,
             "run_id": run_id,
         },
