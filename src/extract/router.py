@@ -128,6 +128,18 @@ class ProcessedFile:
     embedded: list[EmbeddedDocument] = field(default_factory=list)
     # Which extractor produced `text`.
     extraction: Extractor = "native"
+    # Offset in `text` at which each page starts, for paged formats (PDF); the
+    # runner turns it into page_start / page_end per chunk.
+    page_starts: list[int] | None = None
+
+
+# Formats whose extraction reports page boundaries. Only PDF: the text Tika
+# returns as XHTML was checked to be identical to its plain text for PDF alone.
+_PAGED_SUFFIXES = frozenset({".pdf"})
+
+
+def _is_paged(rel_path: str) -> bool:
+    return Path(rel_path).suffix.lower() in _PAGED_SUFFIXES
 
 
 def _chunk_for(
@@ -175,6 +187,7 @@ def process_file(
     media_type: str | None = None
     title: str | None = None
     pages: int | None = None
+    page_starts: list[int] | None = None
     embedded: list[EmbeddedDocument] = []
 
     if format_class == "unknown":
@@ -202,11 +215,12 @@ def process_file(
         )
         media_type = native_media_type(path.suffix)
     else:
-        result = tika.extract(path, rel_path.rsplit("/", 1)[-1])
+        result = tika.extract(path, rel_path.rsplit("/", 1)[-1], pages=_is_paged(rel_path))
         text = result.text
         media_type = result.media_type
         title = result.title
         pages = result.pages
+        page_starts = result.page_starts
         embedded = result.embedded
         extractor = "tika"
 
@@ -260,4 +274,5 @@ def process_file(
         format_class=format_class,
         extraction=extractor,
         embedded=embedded,
+        page_starts=page_starts,
     )

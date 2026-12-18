@@ -40,6 +40,7 @@ FEATURES: tuple[str, ...] = (
     "validate",
     "delete_runs",
     "document_extraction",
+    "page_numbers",
 )
 
 DOCUMENT_ORDERS = ("path", "recent")

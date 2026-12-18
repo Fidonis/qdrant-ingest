@@ -88,6 +88,7 @@ what lets several jobs share one collection: a job's scope is
 | `ingest_job` / `ingest_run` | job scope and generation, keyword-indexed |
 | `title`, `file_name`, `rel_path`, `source_label` | provenance |
 | `chunk_index`, `total_chunks`, `file_type`, `media_type` | chunk metadata |
+| `page_start`, `page_end` | the first and the last page (1-based) the chunk comes from; PDF only, absent where the page cannot be told |
 | `file_mtime`, `file_size`, `content_sha256`, `ingested_at` | change tracking |
 | `embedding_model`, `collection` | which model wrote this |
 

@@ -24,6 +24,7 @@ from qdrant_client.models import PointStruct
 
 from catalog.schema import ACCESS_FIELDS, JobConfig, LocalSource
 from chunk import chunk_paragraphs
+from chunk.pages import page_ranges
 from config import Settings
 from embed.client import EmbedderProtocol, EmbeddingUnavailableError
 from engine.guards import check_vanished_deletion
@@ -573,6 +574,9 @@ class JobRunner:
         # rights of its container.
         access = job.target.access_payload(file.rel_path)
         file_name = rel_path.rsplit("/", 1)[-1]
+        # Over the chunks that are really written, so a chunk split further on
+        # the way still gets its own pages.
+        pages = page_ranges(processed.text, processed.page_starts or [], chunks)
         points = []
         for index, (chunk, vector) in enumerate(zip(chunks, vectors, strict=True)):
             payload: dict[str, object] = {
@@ -595,6 +599,9 @@ class JobRunner:
                 "ingested_at": ingested_at,
                 "embedding_model": model,
             }
+            page = pages[index]
+            if page is not None:
+                payload["page_start"], payload["page_end"] = page
             payload.update(access)
             payload.update(job.target.extra_payload)
             points.append(

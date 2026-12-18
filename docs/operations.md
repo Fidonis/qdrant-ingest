@@ -122,6 +122,15 @@ this bridge", not the open internet.
 | image | `.png .jpg .jpeg .tiff` | Tika OCR (`-full` only) | paragraph window |
 | archive | `.zip .tar .7z` | not ingested | — |
 
+A PDF is requested from Tika as `/rmeta/xml` instead of `/rmeta/text`: the
+same parse as XHTML, in which every page is a `<div class="page">`. The text
+read from it is identical to the plain text, so nothing is re-embedded for it;
+what it adds is `page_start` and `page_end` on every chunk, the pages the
+chunk's first and last word stand on. Documents indexed before this keep their
+points as they are and gain the two fields when they change or at the next
+`full` run. A chunk whose words cannot be found in the text again carries
+neither field, never a guessed page.
+
 Markdown bypassing Tika is a correctness requirement, not an optimisation:
 Tika's plaintext handler strips the `#` markers, which are the only signal
 the heading-aware chunker has.
