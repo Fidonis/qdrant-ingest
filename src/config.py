@@ -48,6 +48,22 @@ class Settings(BaseSettings):
     # connections_secret, like the connection api-keys. See catalog.secret_store.
     secrets_file: str = "/config/catalog/secrets.yaml"
 
+    # Connection registry (papaia Connect)
+    #
+    # `${connect:<account>}` is answered by the registry at connect_url, with a
+    # token of the service account connect_client_id (client credentials at
+    # connect_token_url). Empty connect_url: no registry, such references are
+    # load errors. See catalog.connect_http.
+    connect_url: str = ""
+    connect_token_url: str = ""
+    connect_client_id: str = "svc-rag-ingest"
+    connect_client_secret: str = ""
+    connect_service: str = "rag"
+    connect_ca_file: str = ""
+    connect_client_cert: str = ""
+    connect_client_key: str = ""
+    connect_timeout: float = 15.0
+
     # Job catalog
     #
     # The catalog lives in its own subdirectory of the config bundle, next to

@@ -11,8 +11,10 @@ Invariants this module enforces:
   run before the scan phase ever sees a half-synchronised tree.
 """
 
+import functools
 import logging
 import math
+import os
 import time
 import uuid
 from collections.abc import Callable, Sequence
@@ -22,6 +24,7 @@ from typing import Literal
 
 from qdrant_client.models import PointStruct
 
+from catalog.connect import CORRELATION_ID, RegistryError
 from catalog.schema import ACCESS_FIELDS, JobConfig, LocalSource
 from chunk import chunk_paragraphs
 from config import Settings
@@ -30,6 +33,7 @@ from engine.guards import check_vanished_deletion
 from engine.modes import access_sha, job_params_sha, sha256_file, sha256_text
 from engine.progress import DEFAULT_INTERVAL, ProgressFlusher
 from extract import ProcessedFile, TikaClient, TikaError, process_file
+from rights import DerivedRights, RightsError, derive_job_rights
 from sources import ScannedFile, scan_tree, sync_job
 from sources.rclone import SyncResult
 from state import DocumentRow, RunRow, StateStore, now_iso
@@ -42,6 +46,8 @@ Mode = Literal["full", "append", "upsert"]
 FullScope = Literal["job", "collection"]
 
 SyncFn = Callable[[JobConfig, Settings], SyncResult]
+# Derives a job's rights from its source system; given the scanned paths.
+RightsFn = Callable[[JobConfig, Sequence[str]], DerivedRights]
 ShouldAbort = Callable[[], bool]
 
 
@@ -58,6 +64,7 @@ class JobRunner:
         sync_fn: SyncFn | None = None,
         progress_interval: float = DEFAULT_INTERVAL,
         clock: Callable[[], float] = time.monotonic,
+        rights_fn: RightsFn | None = None,
     ) -> None:
         self._progress_interval = progress_interval
         self._clock = clock
@@ -71,6 +78,11 @@ class JobRunner:
         # Documents whose access fields a run rewrote without re-embedding,
         # per run id; reported as one event when the scan ends.
         self._access_updates: dict[str, int] = {}
+        self._rights: RightsFn = rights_fn or functools.partial(
+            derive_job_rights, environ=os.environ
+        )
+        # Rights a provider derived for a running run, per run id.
+        self._run_rights: dict[str, DerivedRights] = {}
 
     # ── public entry ─────────────────────────────────────────────────────────
 
@@ -104,6 +116,8 @@ class JobRunner:
             phase="scanning" if skip_sync or isinstance(job.source, LocalSource) else "syncing",
         )
         self._state.create_run(run)
+        # Reads from the connection registry carry the run id into its audit.
+        correlation = CORRELATION_ID.set(run.run_id)
         try:
             self._execute(
                 job,
@@ -121,11 +135,22 @@ class JobRunner:
             run.status = "failed"
             run.error = str(exc)
             self._state.add_event(run.run_id, "error", str(exc), source="embed")
+        except RegistryError as exc:
+            run.status = "failed"
+            run.error = f"connection registry: {exc}"
+            self._state.add_event(run.run_id, "error", run.error, source="sync")
+        except RightsError as exc:
+            run.status = "failed"
+            run.error = f"rights: {exc}"
+            self._state.add_event(run.run_id, "error", run.error)
         except Exception as exc:
             log.exception("[%s] run %s crashed", job.id, run.run_id)
             run.status = "failed"
             run.error = f"{type(exc).__name__}: {exc}"
             self._state.add_event(run.run_id, "error", run.error)
+        finally:
+            CORRELATION_ID.reset(correlation)
+            self._run_rights.pop(run.run_id, None)
 
         if run.status == "running":
             run.status = "success"
@@ -214,6 +239,10 @@ class JobRunner:
         run.files_seen = len(files)
         if files and delete_vanished:  # a batch caller feeds only part of the tree
             self._warn_unused_rules(job, run, files)
+        if job.rights_provider is not None:
+            # Before any document is written: a provider that fails fails the run,
+            # it never falls back to rights the job did not derive.
+            self._derive_rights(job, run, files, dry_run=dry_run)
         progress.phase("embedding")
 
         params_sha = job_params_sha(job, settings)
@@ -278,6 +307,24 @@ class JobRunner:
 
         if not dry_run:
             writer.upsert_meta(collection, model, vector_dim)
+
+    def _derive_rights(
+        self, job: JobConfig, run: RunRow, files: Sequence[ScannedFile], *, dry_run: bool
+    ) -> None:
+        rights = self._rights(job, [file.rel_path for file in files])
+        for message in rights.warnings:
+            log.warning("[%s] rights: %s", job.id, message)
+            self._state.add_event(run.run_id, "warning", f"rights: {message}")
+        self._run_rights[run.run_id] = rights
+        if not dry_run:
+            self._state.save_job_rights(job.id, run.run_id, rights.as_dict())
+
+    def _access_payload(self, job: JobConfig, run: RunRow, rel_path: str) -> dict[str, list[str]]:
+        """The access fields of a file: derived for this run, or from the catalog."""
+        rights = self._run_rights.get(run.run_id)
+        if rights is not None:
+            return rights.access_payload(job.target.acl_tags, rel_path)
+        return job.target.access_payload(rel_path)
 
     def _warn_unused_rules(
         self, job: JobConfig, run: RunRow, files: Sequence[ScannedFile]
@@ -568,7 +615,7 @@ class JobRunner:
         ingested_at = now_iso()
         # From the scanned file, not rel_path: an embedded document takes the
         # rights of its container.
-        access = job.target.access_payload(file.rel_path)
+        access = self._access_payload(job, run, file.rel_path)
         file_name = rel_path.rsplit("/", 1)[-1]
         points = []
         for index, (chunk, vector) in enumerate(zip(chunks, vectors, strict=True)):
@@ -640,7 +687,7 @@ class JobRunner:
         A row that is not indexed is reconciled as well: it may have points of
         an earlier version. Without any, the write matches nothing.
         """
-        access = job.target.access_payload(file.rel_path)
+        access = self._access_payload(job, run, file.rel_path)
         sha = access_sha(access)
         if state_row.rights_sha == sha:
             return

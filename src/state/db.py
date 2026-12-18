@@ -7,6 +7,7 @@ run in autocommit (``isolation_level=None``); transaction boundaries are
 always explicit.
 """
 
+import json
 import sqlite3
 import threading
 from collections.abc import Iterator
@@ -500,6 +501,31 @@ class StateStore:
             "deleted_runs": runs,
             "deleted_events": events,
             "skipped_running": running,
+        }
+
+    # ── derived rights ───────────────────────────────────────────────────────
+
+    def save_job_rights(self, job_id: str, run_id: str, rights: dict[str, Any]) -> None:
+        with self._write() as conn:
+            conn.execute(
+                "INSERT INTO job_rights (job_id, run_id, derived_at, rights) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(job_id) DO UPDATE SET run_id = excluded.run_id, "
+                "derived_at = excluded.derived_at, rights = excluded.rights",
+                (job_id, run_id, now_iso(), json.dumps(rights, sort_keys=True)),
+            )
+
+    def get_job_rights(self, job_id: str) -> dict[str, Any] | None:
+        row = self._conn().execute(
+            "SELECT job_id, run_id, derived_at, rights FROM job_rights WHERE job_id = ?",
+            (job_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return {
+            "job_id": row["job_id"],
+            "run_id": row["run_id"],
+            "derived_at": row["derived_at"],
+            **json.loads(row["rights"]),
         }
 
     # ── run events ───────────────────────────────────────────────────────────
