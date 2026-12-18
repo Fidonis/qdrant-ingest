@@ -7,6 +7,7 @@ run in autocommit (``isolation_level=None``); transaction boundaries are
 always explicit.
 """
 
+import json
 import sqlite3
 import threading
 from collections.abc import Iterator
@@ -693,3 +694,136 @@ class StateStore:
             (job_id,),
         ).fetchall()
         return [dict(row) for row in rows]
+
+    # ── change events: ledger and outbox ─────────────────────────────────────
+
+    def seed_change_ledger(self, job_id: str) -> int:
+        """Take the job's indexed documents into the ledger, the ones it lacks.
+
+        Run at the start of every run while change events are on: a document that
+        was indexed before they were switched on is then known, so its next change
+        is announced as an update, not as an addition.
+        """
+        with self._write() as conn:
+            cursor = conn.execute(
+                "INSERT OR IGNORE INTO change_ledger (job_id, source, collection, content_sha) "
+                "SELECT job_id, source, collection, content_sha FROM documents "
+                "WHERE job_id = ? AND status = 'indexed'",
+                (job_id,),
+            )
+            return cursor.rowcount
+
+    def ledger_hash(self, job_id: str, source: str) -> str | None:
+        row = self._conn().execute(
+            "SELECT content_sha FROM change_ledger WHERE job_id = ? AND source = ?",
+            (job_id, source),
+        ).fetchone()
+        return str(row["content_sha"]) if row else None
+
+    def ledger_sources(self, job_id: str) -> dict[str, str]:
+        rows = self._conn().execute(
+            "SELECT source, content_sha FROM change_ledger WHERE job_id = ?", (job_id,)
+        ).fetchall()
+        return {row["source"]: row["content_sha"] for row in rows}
+
+    def record_change(
+        self,
+        event: dict[str, Any],
+        ledger: tuple[str, str, str, str | None],
+        now: float,
+    ) -> None:
+        """One change event into the outbox and the ledger moved along, together.
+
+        ``ledger`` is (job_id, source, collection, content_sha); a None hash removes
+        the document from the ledger.
+        """
+        job_id, source, collection, content_sha = ledger
+        with self._write() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO change_outbox (event_id, job_id, run_id, type, body, "
+                "created_at, attempts, next_attempt_at, state) "
+                "VALUES (?, ?, ?, ?, ?, ?, 0, ?, 'pending')",
+                (
+                    event["id"],
+                    job_id,
+                    event["data"].get("run_id"),
+                    event["type"],
+                    json.dumps(event, separators=(",", ":"), sort_keys=True),
+                    now,
+                    now,
+                ),
+            )
+            if content_sha is None:
+                conn.execute(
+                    "DELETE FROM change_ledger WHERE job_id = ? AND source = ?", (job_id, source)
+                )
+            else:
+                conn.execute(
+                    "INSERT OR REPLACE INTO change_ledger "
+                    "(job_id, source, collection, content_sha) VALUES (?, ?, ?, ?)",
+                    (job_id, source, collection, content_sha),
+                )
+
+    def due_changes(self, now: float, limit: int) -> list[dict[str, Any]]:
+        rows = self._conn().execute(
+            "SELECT event_id, type, body, created_at, attempts FROM change_outbox "
+            "WHERE state = 'pending' AND next_attempt_at <= ? "
+            "ORDER BY created_at, event_id LIMIT ?",
+            (now, limit),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def change_delivered(self, event_id: str) -> None:
+        with self._write() as conn:
+            conn.execute("DELETE FROM change_outbox WHERE event_id = ?", (event_id,))
+
+    def change_attempted(
+        self,
+        event_id: str,
+        *,
+        state: str,
+        next_attempt_at: float,
+        status: int | None,
+        error: str | None,
+    ) -> None:
+        with self._write() as conn:
+            conn.execute(
+                "UPDATE change_outbox SET attempts = attempts + 1, state = ?, "
+                "next_attempt_at = ?, last_status = ?, last_error = ? WHERE event_id = ?",
+                (state, next_attempt_at, status, error, event_id),
+            )
+
+    def prune_changes(self, before: float) -> int:
+        """Drop refused and expired events created before ``before``."""
+        with self._write() as conn:
+            cursor = conn.execute(
+                "DELETE FROM change_outbox WHERE state != 'pending' AND created_at < ?",
+                (before,),
+            )
+            return cursor.rowcount
+
+    def change_outbox_status(self, recent: int = 20) -> dict[str, Any]:
+        counts = {
+            row["state"]: int(row["n"])
+            for row in self._conn().execute(
+                "SELECT state, COUNT(*) AS n FROM change_outbox GROUP BY state"
+            ).fetchall()
+        }
+        oldest = self._conn().execute(
+            "SELECT MIN(created_at) FROM change_outbox WHERE state = 'pending'"
+        ).fetchone()[0]
+        failures = self._conn().execute(
+            "SELECT event_id, job_id, type, state, attempts, last_status, last_error "
+            "FROM change_outbox WHERE state != 'pending' OR attempts > 0 "
+            "ORDER BY next_attempt_at DESC LIMIT ?",
+            (recent,),
+        ).fetchall()
+        return {
+            "pending": counts.get("pending", 0),
+            "refused": counts.get("refused", 0),
+            "expired": counts.get("expired", 0),
+            "oldest_pending_at": (
+                datetime.fromtimestamp(oldest, tz=UTC).isoformat() if oldest else None
+            ),
+            "recent_failures": [dict(row) for row in failures],
+        }

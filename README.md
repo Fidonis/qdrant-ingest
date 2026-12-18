@@ -247,6 +247,7 @@ is free; `/metrics` follows `QI_METRICS_AUTH`.
 | GET | `/v1/jobs/{id}/quality` | documents whose extraction looks empty, scanned or garbled ([curation](docs/curation.md)) |
 | POST | `/v1/jobs/{id}/review` | approve or reject documents waiting for review (`sources`, `decision`, `by`, `reason`) |
 | GET · POST · DELETE | `/v1/jobs/{id}/blocks` | the block list: documents removed from the index that no run brings back |
+| GET | `/v1/outbox` | change events waiting for delivery and the ones that failed ([change events](docs/change-events.md)) |
 | GET | `/v1/runs` · `/v1/runs/{id}` | run history with counters, progress and events (`job_id`, `status`, `since`, `limit`) |
 | DELETE | `/v1/runs/{id}` | cooperative abort |
 | DELETE | `/v1/jobs/{id}/runs` | delete a job's run history, optionally for a period (`since`, `until`, `dry_run`, `confirm`) |
@@ -278,7 +279,7 @@ errors is still a 200; nothing is written or applied.
 
 `GET /health` lists `features`, what this build offers beyond the original
 surface (`run_progress`, `documents`, `validate`, `delete_runs`, `quality`,
-`review`, `blocks`, `tables`, `secret_store`). A client that
+`review`, `blocks`, `tables`, `change_events`, `secret_store`). A client that
 talks to several releases checks the list instead of comparing versions.
 
 `DELETE /v1/jobs/{id}/runs` deletes the runs of a job, with their event logs.

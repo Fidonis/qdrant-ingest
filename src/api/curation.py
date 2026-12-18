@@ -78,3 +78,8 @@ def register_curation_routes(router: APIRouter, engine: JobEngine) -> None:
         if not _call(lambda: engine.curation.unblock(job_id, source)):
             raise HTTPException(status_code=404, detail=f"'{source}' is not blocked")
         return {"unblocked": source}
+
+    @router.get("/outbox")
+    def change_outbox() -> dict[str, Any]:
+        """Change events waiting for delivery, and the ones that failed."""
+        return engine.outbox_status()

@@ -81,6 +81,19 @@ configuration (the tesseract engine under `engines`, named in
 count towards the extraction parameters, so changing them re-extracts
 documents either way.
 
+### Change events
+
+Off unless `QI_EVENTS_TARGET_URL` is set; see [change-events.md](change-events.md).
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `QI_EVENTS_TARGET_URL` | — | receiver address, `/<event type>` is appended |
+| `QI_EVENTS_SECRET` | — | signing secret, base64, at least 32 bytes decoded |
+| `QI_EVENTS_SOURCE` | derived | CloudEvents `source` |
+| `QI_EVENTS_CA_FILE` | — | CA bundle for an `https` receiver with a private CA |
+| `QI_EVENTS_TIMEOUT` | `10` | seconds per delivery attempt |
+| `QI_EVENTS_MAX_AGE` | `259200` | seconds an undeliverable event is retried before it expires |
+
 ### Security
 
 | Variable | Default | Meaning |

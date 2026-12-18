@@ -96,7 +96,10 @@ _V3: tuple[str, ...] = ("ALTER TABLE documents ADD COLUMN rights_sha TEXT",)
 #   together with its documents row);
 # - document_approvals: documents released from review, so a job in review mode
 #   indexes them;
-# - document_blocks: documents taken out of the index that no run may bring back.
+# - document_blocks: documents taken out of the index that no run may bring back;
+# - change_ledger: the content hash last announced per document, so a run can tell
+#   an added document from an updated one (only kept while change events are on);
+# - change_outbox: change events waiting for delivery, retried from here.
 #
 # The number is above the ones taken on other branches of the same release (4, 5):
 # apply_migrations never goes back for a lower number.
@@ -131,6 +134,31 @@ _V6: tuple[str, ...] = (
       PRIMARY KEY (job_id, source)
     )
     """,
+    """
+    CREATE TABLE change_ledger (
+      job_id       TEXT NOT NULL,
+      source       TEXT NOT NULL,
+      collection   TEXT NOT NULL,
+      content_sha  TEXT NOT NULL,
+      PRIMARY KEY (job_id, source)
+    )
+    """,
+    """
+    CREATE TABLE change_outbox (
+      event_id         TEXT PRIMARY KEY,
+      job_id           TEXT NOT NULL,
+      run_id           TEXT,
+      type             TEXT NOT NULL,
+      body             TEXT NOT NULL,
+      created_at       REAL NOT NULL,
+      attempts         INTEGER NOT NULL DEFAULT 0,
+      next_attempt_at  REAL NOT NULL,
+      state            TEXT NOT NULL,
+      last_status      INTEGER,
+      last_error       TEXT
+    )
+    """,
+    "CREATE INDEX idx_change_outbox_due ON change_outbox(state, next_attempt_at)",
 )
 
 MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = (

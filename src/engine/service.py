@@ -20,7 +20,9 @@ from catalog.schema import JobConfig, LocalSource
 from catalog.secret_store import SecretStore
 from config import APP_VERSION, Settings
 from connections.registry import ConnectionRegistry, UnknownConnectionError
+from engine.changes import ChangeRecorder
 from engine.curation import Curation
+from engine.delivery import ChangeDelivery
 from engine.locks import LockingRunner, RunRejectedError
 from engine.runner import FullScope, Mode
 from scheduler import IngestScheduler, jobs_to_run_on_startup
@@ -45,6 +47,7 @@ FEATURES: tuple[str, ...] = (
     "review",
     "blocks",
     "tables",
+    "change_events",
 )
 
 DOCUMENT_ORDERS = ("path", "recent")
@@ -723,12 +726,43 @@ class JobEngine:
     # ── curation ─────────────────────────────────────────────────────────────
 
     @functools.cached_property
+    def changes(self) -> ChangeRecorder:
+        """Records the removals the block list makes; runs record their own."""
+        return ChangeRecorder(self._settings, self._state)
+
+    @functools.cached_property
     def curation(self) -> Curation:
+        def removed(job: JobConfig, documents: list[tuple[str, str]]) -> None:
+            for source, _content_sha in documents:
+                self.changes.removed(job, None, source)
+
         return Curation(
             self._state,
             self.get_job,
             lambda job: self._registry.writer(job.target.connection),
+            on_removed=removed,
         )
+
+    def start_change_delivery(self) -> ChangeDelivery | None:
+        """Send recorded change events in the background, when they are configured."""
+        target = self.changes.target
+        if target is None:
+            return None
+        delivery = ChangeDelivery(target, self._state)
+        delivery.start(self._shutdown)
+        log.info("change events go to %s", target.base_url)
+        return delivery
+
+    def outbox_status(self) -> dict[str, Any]:
+        """The change events waiting for delivery and the ones that failed."""
+        target = self.changes.target
+        return {
+            "enabled": target is not None,
+            "problem": self.changes.problem,
+            "target": target.base_url if target is not None else None,
+            "source": target.source if target is not None else None,
+            **self._state.change_outbox_status(),
+        }
 
     def _with_quality(self, job_id: str, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Each document listing entry with its quality flags (None: none)."""

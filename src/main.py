@@ -135,6 +135,7 @@ def main() -> None:
     engine = build_engine(settings, metrics)
     app = create_app(settings, engine, metrics)
     engine.startup()
+    engine.start_change_delivery()
     try:
         uvicorn.run(
             app,

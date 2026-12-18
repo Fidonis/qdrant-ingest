@@ -26,6 +26,7 @@ from catalog.schema import ACCESS_FIELDS, JobConfig, LocalSource
 from chunk import chunk_paragraphs
 from config import Settings
 from embed.client import EmbedderProtocol, EmbeddingUnavailableError
+from engine.changes import ChangeRecorder
 from engine.guards import check_vanished_deletion
 from engine.modes import (
     access_sha,
@@ -84,6 +85,8 @@ class JobRunner:
         self._access_updates: dict[str, int] = {}
         # Documents a run left waiting for review, per run id; reported likewise.
         self._pending: dict[str, int] = {}
+        # Off unless QI_EVENTS_TARGET_URL is set; then every change is recorded.
+        self.changes = ChangeRecorder(settings, state)
 
     # ── public entry ─────────────────────────────────────────────────────────
 
@@ -147,6 +150,7 @@ class JobRunner:
         run.current = None
         self._state.update_run(run)
         self._state.prune_runs(job.id, self._settings.run_history_limit)
+        self.changes.forget(run.run_id)
         return run
 
     # ── run phases ───────────────────────────────────────────────────────────
@@ -209,6 +213,8 @@ class JobRunner:
             # Before a full run forgets the state: what was searchable when review
             # was switched on stays searchable.
             self._state.approve_indexed(job.id)
+        if not dry_run:
+            self.changes.begin(job, run.run_id, full=mode == "full")
 
         if not dry_run:
             if mode == "full" and scope == "collection":
@@ -309,6 +315,7 @@ class JobRunner:
         if mode == "full" and not dry_run:
             sweep_job = None if scope == "collection" else job.id
             writer.sweep_stale(collection, run.run_id, sweep_job)
+            self.changes.swept(job, run.run_id)
 
         if not dry_run:
             writer.upsert_meta(collection, model, vector_dim)
@@ -355,6 +362,7 @@ class JobRunner:
         for each in tracked:
             writer.delete_by_source(job.target.collection, job.id, each)
             self._state.delete_document(job.id, each)
+            self.changes.removed(job, run.run_id, each)
 
     def _report_curation(self, run: RunRow, skipped_blocked: int, *, dry_run: bool) -> None:
         pending = self._pending.pop(run.run_id, 0)
@@ -724,7 +732,8 @@ class JobRunner:
         run.docs_indexed += 1
         run.chunks_upserted += len(points)
 
-        # The state row commits only now — after every chunk is upserted.
+        # The state row commits only now — after every chunk is upserted. The change
+        # event follows it, so a crash in between loses no committed document.
         self._save_row(
             job,
             run,
@@ -739,6 +748,7 @@ class JobRunner:
             rel_path=rel_path,
             rights_sha=access_sha(access),
         )
+        self.changes.indexed(job, run.run_id, source, content_sha)
         return True
 
     def _reconcile_access(
@@ -837,6 +847,7 @@ class JobRunner:
             writer.delete_by_source(job.target.collection, job.id, source)
             self._state.delete_document(job.id, source)
             run.docs_deleted += 1
+            self.changes.removed(job, run.run_id, source)
         return produced
 
     def _embedded_sources_in_state(self, job: JobConfig, parent_source: str) -> set[str]:
@@ -877,6 +888,7 @@ class JobRunner:
             writer.delete_by_source(collection, job.id, source)
             self._state.delete_document(job.id, source)
             run.docs_deleted += 1
+            self.changes.removed(job, run.run_id, source)
 
     # ── state row helper ─────────────────────────────────────────────────────
 
