@@ -21,6 +21,12 @@ based on merged pull requests; this file mirrors the published releases.
   set by the managing side survives. The point payload is unchanged.
 
 ### Security
+- The image builds rclone 1.76.1 from its pinned source with Go 1.27.5 and
+  `golang.org/x/net` v0.64.0 (`docker/rclone-x-net.patch`), as 1.1.3 does.
+  The published rclone 1.76.0 carried `golang.org/x/net` v0.62.0
+  (CVE-2026-97044, CVE-2026-97047, HIGH) and Go 1.27.3; no rclone release
+  is built with v0.64.0 yet. The rclone license text is in the image at
+  `/usr/share/licenses/rclone/COPYING`.
 - The image raises `login.defs` and `passwd` to exactly 1:4.17.5-0+deb13u1
   (CVE-2026-135901, CVE-2026-150246). Debian replaced the version pinned
   before in its archive, so the image could no longer be built.
