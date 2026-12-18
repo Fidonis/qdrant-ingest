@@ -3,10 +3,13 @@
 import json
 from pathlib import Path
 
-from catalog.schema import ChunkingConfig
-from config import Settings
-from extract import TikaClient, process_file
+import pytest
 
+from catalog.schema import ChunkingConfig, ExtractionConfig
+from config import Settings
+from extract import DoclingClient, DoclingError, TikaClient, process_file
+
+from fakes.docling import FakeDocling
 from fakes.tika import FakeTika
 from support import golden_chunks, golden_input
 
@@ -193,3 +196,140 @@ def test_email_embedded_documents_pass_through(
     assert len(result.embedded) == 1
     assert result.embedded[0].name == "report.pdf"
     assert result.embedded[0].text == "Attached report text"
+
+
+# ── docling ──────────────────────────────────────────────────────────────────
+
+
+def _docling(fake: FakeDocling) -> DoclingClient:
+    return DoclingClient("http://docling.test", transport=fake.transport(), sleep=lambda _d: None)
+
+
+def _pdf(tmp_path: Path, name: str = "offer.pdf") -> Path:
+    path = tmp_path / name
+    path.write_bytes(b"%PDF-sample")
+    return path
+
+
+def test_docling_converts_documents_to_markdown_chunks(
+    tmp_path: Path, tika_client: TikaClient, fake_tika: FakeTika
+) -> None:
+    fake = FakeDocling()
+    fake.markdown["offer.pdf"] = (
+        "# Offer\n\nIntro.\n\n## Prices\n\n| item | price |\n|---|---|\n| A | 10 |"
+    )
+    result = process_file(
+        _pdf(tmp_path),
+        "offer.pdf",
+        ChunkingConfig(),
+        Settings(),
+        tika_client,
+        extraction=ExtractionConfig(engine="docling"),
+        docling=_docling(fake),
+    )
+    assert fake_tika.calls == 0
+    assert result.status == "ok"
+    assert result.extraction == "docling"
+    assert result.title == "Offer"
+    # Heading-aware: every section a chunk of its own, the table kept whole.
+    assert result.chunks[0].startswith("# Offer")
+    assert result.chunks[1].startswith("## Prices") and "| A | 10 |" in result.chunks[1]
+
+
+def test_tika_stays_the_default(
+    tmp_path: Path, tika_client: TikaClient, fake_tika: FakeTika
+) -> None:
+    fake = FakeDocling()
+    result = process_file(
+        _pdf(tmp_path), "offer.pdf", ChunkingConfig(), Settings(), tika_client,
+        docling=_docling(fake),
+    )
+    assert fake.calls == 0
+    assert fake_tika.calls == 1
+    assert result.extraction == "tika"
+
+
+def test_docling_failure_falls_back_to_tika(
+    tmp_path: Path, tika_client: TikaClient, fake_tika: FakeTika
+) -> None:
+    fake = FakeDocling()
+    fake.task_failure = "damaged file"
+    # Enough text per page that Tika's scanned-PDF heuristic does not apply.
+    fake_tika.set_response(
+        "offer.pdf",
+        [{"X-TIKA:content": "Offer text. " * 20, "Content-Type": "application/pdf"}],
+    )
+    result = process_file(
+        _pdf(tmp_path), "offer.pdf", ChunkingConfig(), Settings(), tika_client,
+        extraction=ExtractionConfig(engine="docling"),
+        docling=_docling(fake),
+    )
+    assert fake_tika.calls == 1
+    assert result.status == "ok"
+    assert result.extraction == "tika"
+    assert result.notes and "damaged file" in result.notes[0]
+
+
+def test_docling_failure_without_fallback_raises(
+    tmp_path: Path, tika_client: TikaClient, fake_tika: FakeTika
+) -> None:
+    fake = FakeDocling()
+    fake.task_failure = "damaged file"
+    with pytest.raises(DoclingError):
+        process_file(
+            _pdf(tmp_path), "offer.pdf", ChunkingConfig(), Settings(), tika_client,
+            extraction=ExtractionConfig(engine="docling", fallback=False),
+            docling=_docling(fake),
+        )
+    assert fake_tika.calls == 0
+
+
+@pytest.mark.parametrize("name", ["mail.eml", "data.xml"])
+def test_mail_and_xml_stay_with_tika(
+    tmp_path: Path, tika_client: TikaClient, fake_tika: FakeTika, name: str
+) -> None:
+    fake = FakeDocling()
+    path = tmp_path / name
+    path.write_bytes(b"content")
+    result = process_file(
+        path, name, ChunkingConfig(), Settings(), tika_client,
+        extraction=ExtractionConfig(engine="docling"),
+        docling=_docling(fake),
+    )
+    assert fake.calls == 0
+    assert fake_tika.calls == 1
+    assert result.extraction == "tika"
+
+
+def test_markdown_stays_native_with_docling(tika_client: TikaClient) -> None:
+    fake = FakeDocling()
+    result = process_file(
+        golden_input("markdown", "input.md"), "input.md", ChunkingConfig(), Settings(),
+        tika_client,
+        extraction=ExtractionConfig(engine="docling"),
+        docling=_docling(fake),
+    )
+    assert fake.calls == 0
+    assert result.extraction == "native"
+    assert result.chunks == golden_chunks("markdown")
+
+
+def test_max_chars_caps_a_spaceless_spreadsheet_row(
+    tmp_path: Path, tika_client: TikaClient, fake_tika: FakeTika
+) -> None:
+    row = "Feld;" * 1200  # one "word" of 6000 characters
+    fake_tika.set_response(
+        "form.xlsx",
+        [{"X-TIKA:content": f"Sheet1\nA\tB\n{row}\tx", "Content-Type": "application/vnd.ms-excel"}],
+    )
+    path = tmp_path / "form.xlsx"
+    path.write_bytes(b"xlsx")
+    uncapped = process_file(
+        path, "form.xlsx", ChunkingConfig(words=120, overlap=20), Settings(), tika_client
+    )
+    capped = process_file(
+        path, "form.xlsx", ChunkingConfig(words=120, overlap=20, max_chars=1500), Settings(),
+        tika_client,
+    )
+    assert max(len(chunk) for chunk in uncapped.chunks) > 6000
+    assert all(len(chunk) <= 1500 for chunk in capped.chunks)

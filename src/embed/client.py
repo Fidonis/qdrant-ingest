@@ -5,6 +5,7 @@ Plain httpx — the endpoint contract is one POST route, and the response
 out of order.
 """
 
+import re
 import time
 from collections.abc import Callable
 from typing import Any, Protocol
@@ -14,6 +15,33 @@ import httpx
 
 class EmbeddingUnavailableError(Exception):
     """The embeddings endpoint kept failing; the run must abort."""
+
+
+class EmbeddingInputTooLongError(Exception):
+    """The endpoint rejected an input as longer than the model's context.
+
+    Retrying the same input cannot help, and the endpoint itself is fine: the
+    caller splits the input and tries again instead of aborting the run.
+    """
+
+
+# What OpenAI-compatible servers say about an input above the model's context:
+# llama.cpp/LocalAI ("larger than the max context size"), OpenAI ("maximum
+# context length"), vLLM and others ("too many tokens", "too long").
+_TOO_LONG_RE = re.compile(
+    r"context (size|length|window)|too many tokens|too long|maximum input length",
+    re.IGNORECASE,
+)
+
+
+def _rejects_length(response: httpx.Response) -> bool:
+    if response.status_code < 400:
+        return False
+    try:
+        body = response.text
+    except (UnicodeDecodeError, httpx.ResponseNotRead):
+        return False
+    return bool(_TOO_LONG_RE.search(body))
 
 
 class EmbedderProtocol(Protocol):
@@ -67,6 +95,10 @@ class EmbeddingClient:
         response = self._client.post(
             "/embeddings", json={"model": self._model, "input": texts}
         )
+        if _rejects_length(response):
+            raise EmbeddingInputTooLongError(
+                f"embeddings endpoint rejected an input as too long ({response.status_code})"
+            )
         response.raise_for_status()
         payload: Any = response.json()
         data = payload.get("data")
@@ -77,7 +109,8 @@ class EmbeddingClient:
         return [list(item["embedding"]) for item in ordered]
 
     def embed_batch(self, texts: list[str]) -> list[list[float]]:
-        """One batch with bounded retries; raises EmbeddingUnavailableError."""
+        """One batch with bounded retries; raises EmbeddingUnavailableError, or
+        EmbeddingInputTooLongError at once when an input exceeds the context."""
         if not texts:
             return []
         last_error: Exception | None = None

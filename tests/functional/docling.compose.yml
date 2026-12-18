@@ -1,0 +1,42 @@
+# Manual check of the docling extraction against a real docling-serve and Tika.
+# docling-serve sits on an internal network without a route out, so a model it
+# would have to download at runtime makes the check fail. The checker joins the
+# internal network and the default one (it installs its few dependencies).
+#
+#   docker compose -f tests/functional/docling.compose.yml run --rm checker
+#   docker compose -f tests/functional/docling.compose.yml down -v
+services:
+
+  docling:
+    image: ghcr.io/docling-project/docling-serve-cpu:v1.40.0@sha256:b41479e52136ae0d0d9aeb1fa68fcb49f022393b3b6472a080c3d7359c7052b6
+    environment:
+      DOCLING_SERVE_API_KEY: functional-test-key
+      DOCLING_SERVE_ENABLE_UI: "false"
+      DOCLING_SERVE_MAX_SYNC_WAIT: "600"
+      UVICORN_WORKERS: "1"
+    networks: [extract]
+
+  tika:
+    image: docker.io/apache/tika:4.2.0-1
+    environment:
+      JAVA_OPTS: "-Xmx1g"
+    networks: [extract]
+
+  checker:
+    image: python:3.12-slim
+    working_dir: /repo
+    command: ["sh", "-c", "pip install -q --root-user-action=ignore httpx pydantic pydantic-settings pyyaml apscheduler pillow && python tests/functional/docling_check.py"]
+    environment:
+      PYTHONPATH: /repo/src
+      DOCLING_URL: http://docling:5001
+      DOCLING_KEY: functional-test-key
+      TIKA_URL: http://tika:9998
+    volumes:
+      - ../..:/repo:ro
+    networks: [extract, default]
+    depends_on: [docling, tika]
+    profiles: [check]
+
+networks:
+  extract:
+    internal: true

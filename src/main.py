@@ -16,7 +16,7 @@ from connections.registry import ConnectionRegistry
 from embed import EmbeddingClient, EmbeddingLimiter, LimitedEmbedder
 from engine import JobRunner, LockingRunner
 from engine.service import JobEngine
-from extract import TikaClient
+from extract import DoclingClient, TikaClient
 from mcp_app import OIDCValidator, build_mcp_app
 from sources import sync_job
 from state import StateStore
@@ -59,6 +59,17 @@ def build_engine(settings: Settings, metrics: Metrics) -> JobEngine:
         ocr_language=settings.tika_ocr_language,
         pdf_ocr_strategy=settings.tika_pdf_ocr_strategy,
     )
+    docling = (
+        DoclingClient(
+            settings.docling_url,
+            api_key=settings.docling_api_key,
+            timeout=settings.docling_timeout,
+            poll_wait=settings.docling_poll_wait,
+            ocr_languages=settings.docling_ocr_languages,
+        )
+        if settings.docling_url.strip()
+        else None
+    )
 
     # One shared limiter: the embeddings endpoint is a global bottleneck no
     # matter how many jobs run concurrently.
@@ -85,6 +96,7 @@ def build_engine(settings: Settings, metrics: Metrics) -> JobEngine:
         tika,
         embedder_factory=embedder_for,
         sync_fn=functools.partial(sync_job, environ=environ),
+        docling=docling,
     )
     locking = LockingRunner(runner, state, settings.lock_timeout)
     return JobEngine(
@@ -99,6 +111,9 @@ def build_engine(settings: Settings, metrics: Metrics) -> JobEngine:
             # per-job models are what the runs use.
             "embeddings": lambda: raw_client("_probe").ping(),
             "tika": tika.ping,
+            # Reported only where docling is configured; without it no job may
+            # select it, so its absence is not a degradation.
+            **({"docling": docling.ping} if docling is not None else {}),
         },
         metrics_hook=metrics.record_run,
     )

@@ -81,6 +81,31 @@ configuration (the tesseract engine under `engines`, named in
 count towards the extraction parameters, so changing them re-extracts
 documents either way.
 
+#### Docling (optional)
+
+A job with `extraction.engine: docling` (see [jobs-yaml.md](jobs-yaml.md#extraction))
+sends documents, spreadsheets, presentations, HTML and images to a
+[docling-serve](https://github.com/docling-project/docling-serve) instance
+instead of Tika. docling-serve recognises the layout: reading order, heading
+levels and tables come back as markdown. A chunker for converted markdown then
+splits it at headings and blocks; a long table is cut into groups of whole
+rows, each repeating the table header. Only the conversion of docling-serve is used; its own chunker would
+load a tokenizer from the network and is never called.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `QI_DOCLING_URL` | — | base URL of docling-serve, e.g. `http://docling:5001`; unset = no job may use docling |
+| `QI_DOCLING_API_KEY` | — | sent as `X-Api-Key` when docling-serve sets `DOCLING_SERVE_API_KEY` |
+| `QI_DOCLING_TIMEOUT` | `900` | seconds one document may take, submit to result |
+| `QI_DOCLING_POLL_WAIT` | `5` | seconds each status poll waits on the server |
+| `QI_DOCLING_OCR_LANGUAGES` | `de,en` | OCR languages as BCP-47 tags, comma-separated |
+
+The conversion runs over the asynchronous endpoints of docling-serve, so a
+long PDF on a CPU-only host is not cut off by the server's synchronous wait.
+Pictures are replaced by a placeholder and never sent to a model. Mail stays
+with Tika, which also returns the attachments; markdown, text and data files
+are read directly as before. Tested against docling-serve 1.40.0.
+
 ### Security
 
 | Variable | Default | Meaning |
@@ -112,6 +137,18 @@ this bridge", not the open internet.
 | image | `.png .jpg .jpeg .tiff` | Tika OCR (`-full` only) | paragraph window |
 | archive | `.zip .tar .7z` | not ingested | — |
 
+With `extraction.engine: docling`, the classes document, spreadsheet
+(`.xlsx .xls .ods`), presentation, web (`.html .htm`) and image are converted
+by docling-serve instead. The markdown it returns is split at headings and
+blocks, and a long table into row groups that repeat its header (chunk
+strategy `auto`). The payload field `extraction` names the extractor of every point:
+`native`, `tika` or `docling`.
+
+`chunking.max_chars` caps every chunk at a number of characters after the
+chunker has run, cutting at paragraph, line or word breaks where it can.
+Word counts alone do not bound the tokens: a spreadsheet row or table line
+without spaces is a single "word" of thousands of characters.
+
 Markdown bypassing Tika is a correctness requirement, not an optimisation:
 Tika's plaintext handler strips the `#` markers, which are the only signal
 the heading-aware chunker has.
@@ -123,6 +160,8 @@ a release forces a clean re-embedding on the next run.
 
 | Scenario | Behaviour |
 |---|---|
+| **A chunk is longer than the model's context** | the endpoint rejects it (llama.cpp and LocalAI answer `larger than the max context size`, OpenAI `maximum context length`). The batch is embedded chunk by chunk, and a rejected chunk is halved and embedded again, at most six times. Only if a piece still does not fit is that one document recorded as `failed_embed`; the run continues. Set `chunking.max_chars` to avoid the extra requests |
+| **docling-serve fails on a document** | with `extraction.fallback: true` (the default) the same file is extracted with Tika and a warning names the reason; with `false` the document becomes `failed_extract`. The run continues either way |
 | **Embeddings endpoint dies mid-run** | the batch is retried `QI_EMBED_RETRIES` times, then the run fails. Committed documents stay; **no sweep, no delete phase**. The next run resumes at the first uncommitted document |
 | **Dimension conflict** | `ensure_collection` raises before any write, naming the existing dimension, the model's dimension, and the way out (`full_scope: collection`) |
 | **Two jobs, one collection, different models** | a validation error at load time, visible under `GET /v1/config`. Second line of defense: `ensure_collection` compares against `_collection_meta` |

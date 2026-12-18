@@ -24,12 +24,24 @@ from qdrant_client.models import PointStruct
 
 from catalog.schema import ACCESS_FIELDS, JobConfig, LocalSource
 from chunk import chunk_paragraphs
+from chunk.cap import cap_chunks, halve
 from config import Settings
-from embed.client import EmbedderProtocol, EmbeddingUnavailableError
+from embed.client import (
+    EmbedderProtocol,
+    EmbeddingInputTooLongError,
+    EmbeddingUnavailableError,
+)
 from engine.guards import check_vanished_deletion
 from engine.modes import access_sha, job_params_sha, sha256_file, sha256_text
 from engine.progress import DEFAULT_INTERVAL, ProgressFlusher
-from extract import ProcessedFile, TikaClient, TikaError, process_file
+from extract import (
+    DoclingClient,
+    DoclingError,
+    ProcessedFile,
+    TikaClient,
+    TikaError,
+    process_file,
+)
 from sources import ScannedFile, scan_tree, sync_job
 from sources.rclone import SyncResult
 from state import DocumentRow, RunRow, StateStore, now_iso
@@ -42,6 +54,14 @@ Mode = Literal["full", "append", "upsert"]
 FullScope = Literal["job", "collection"]
 
 SyncFn = Callable[[JobConfig, Settings], SyncResult]
+
+# How often a chunk the embeddings endpoint rejects as too long is halved before
+# the document is given up: 6 halvings leave 1/64 of the chunk.
+_MAX_SPLIT_DEPTH = 6
+
+
+class _ChunkTooLongError(Exception):
+    """A chunk stayed too long for the model after every split."""
 ShouldAbort = Callable[[], bool]
 
 
@@ -58,6 +78,7 @@ class JobRunner:
         sync_fn: SyncFn | None = None,
         progress_interval: float = DEFAULT_INTERVAL,
         clock: Callable[[], float] = time.monotonic,
+        docling: DoclingClient | None = None,
     ) -> None:
         self._progress_interval = progress_interval
         self._clock = clock
@@ -66,6 +87,7 @@ class JobRunner:
         # Resolved per run from the job's target connection -- see _execute.
         self._writer_factory = writer_factory
         self._tika = tika
+        self._docling = docling
         self._embedder_factory = embedder_factory
         self._sync: SyncFn = sync_fn if sync_fn is not None else sync_job
         # Documents whose access fields a run rewrote without re-embedding,
@@ -412,9 +434,15 @@ class JobRunner:
 
         try:
             processed = process_file(
-                file.abs_path, file.rel_path, job.chunking, self._settings, self._tika
+                file.abs_path,
+                file.rel_path,
+                job.chunking,
+                self._settings,
+                self._tika,
+                extraction=job.extraction,
+                docling=self._docling,
             )
-        except TikaError as exc:
+        except (TikaError, DoclingError) as exc:
             run.docs_failed += 1
             if not dry_run:
                 self._save_row(
@@ -432,6 +460,9 @@ class JobRunner:
                 run.run_id, "error", f"extraction failed: {exc}", source=source
             )
             return {source}
+
+        for note in processed.notes:
+            self._state.add_event(run.run_id, "warning", note, source=source)
 
         if processed.status == "unsupported":
             if not dry_run:
@@ -537,8 +568,26 @@ class JobRunner:
     ) -> bool:
         embedder = self._embedder_factory(model)
         batch_size = job.embedding.batch_size or self._settings.embed_batch_size
-        vectors = embedder.embed_all(chunks, batch_size)
-        run.embed_calls += math.ceil(len(chunks) / max(1, batch_size))
+        try:
+            chunks, vectors = self._embed_chunks(embedder, chunks, batch_size, run)
+        except _ChunkTooLongError as exc:
+            run.docs_failed += 1
+            previous = self._state.get_document(job.id, source)
+            self._save_row(
+                job,
+                run,
+                file,
+                source,
+                "failed_embed",
+                params_sha,
+                content_sha=content_sha,
+                text_sha=text_sha,
+                media_type=processed.media_type,
+                last_error=str(exc),
+                rights_sha=previous.rights_sha if previous is not None else None,
+            )
+            self._state.add_event(run.run_id, "error", str(exc), source=source)
+            return False
 
         if len(vectors) != len(chunks):
             run.docs_failed += 1
@@ -591,6 +640,7 @@ class JobRunner:
                 "content_sha256": content_sha,
                 "ingested_at": ingested_at,
                 "embedding_model": model,
+                "extraction": processed.extraction,
             }
             payload.update(access)
             payload.update(job.target.extra_payload)
@@ -618,6 +668,51 @@ class JobRunner:
             rights_sha=access_sha(access),
         )
         return True
+
+    def _embed_chunks(
+        self,
+        embedder: EmbedderProtocol,
+        chunks: list[str],
+        batch_size: int,
+        run: RunRow,
+    ) -> tuple[list[str], list[list[float]]]:
+        """Vectors for ``chunks``; chunks the endpoint rejects as too long are
+        halved until they fit. Returns the chunks that were really embedded.
+
+        Raises _ChunkTooLongError when a piece is still too long after
+        _MAX_SPLIT_DEPTH halvings; EmbeddingUnavailableError passes through and
+        aborts the run, since then the endpoint itself is the problem.
+        """
+        try:
+            vectors = embedder.embed_all(chunks, batch_size)
+            run.embed_calls += math.ceil(len(chunks) / max(1, batch_size))
+            return chunks, vectors
+        except EmbeddingInputTooLongError:
+            pass
+
+        # The batch held at least one chunk above the model's context. Embed
+        # one by one so the good chunks keep their text, and split the others.
+        out_chunks: list[str] = []
+        out_vectors: list[list[float]] = []
+        for chunk in chunks:
+            pending: list[tuple[str, int]] = [(chunk, 0)]
+            while pending:
+                piece, depth = pending.pop(0)
+                try:
+                    vector = embedder.embed_all([piece], 1)
+                    run.embed_calls += 1
+                except EmbeddingInputTooLongError as exc:
+                    halves = halve(piece)
+                    if depth >= _MAX_SPLIT_DEPTH or len(halves) < 2:
+                        raise _ChunkTooLongError(
+                            f"a chunk of {len(piece)} characters stays above the "
+                            f"context of the embedding model: {exc}"
+                        ) from exc
+                    pending[0:0] = [(half, depth + 1) for half in halves]
+                    continue
+                out_chunks.append(piece)
+                out_vectors.extend(vector)
+        return out_chunks, out_vectors
 
     def _reconcile_access(
         self,
@@ -674,8 +769,9 @@ class JobRunner:
         for embedded in processed.embedded:
             embedded_source = f"{parent_source}!{embedded.name}"
             current.add(embedded_source)
-            chunks = chunk_paragraphs(
-                embedded.text, job.chunking.words, job.chunking.overlap
+            chunks = cap_chunks(
+                chunk_paragraphs(embedded.text, job.chunking.words, job.chunking.overlap),
+                job.chunking.max_chars,
             )
             if not chunks:
                 continue
@@ -685,6 +781,7 @@ class JobRunner:
                 text=embedded.text,
                 media_type=embedded.media_type,
                 title=embedded.name,
+                extraction="tika",
             )
             if self._index_document(
                 writer,
