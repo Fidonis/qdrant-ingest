@@ -377,6 +377,9 @@ class JobConfig(_StrictModel):
     # Document properties written as filterable payload fields: `date` becomes
     # document_date, `author` document_author (the sender of a mail).
     document_metadata: list[Literal["date", "author"]] = Field(default_factory=list)
+    # off: index what is extracted. new: a document that was never indexed waits
+    # for approval. flagged: only such a document with a quality flag waits.
+    review: Literal["off", "new", "flagged"] = "off"
 
     @field_validator("document_metadata")
     @classmethod

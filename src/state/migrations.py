@@ -90,7 +90,55 @@ _V2: tuple[str, ...] = (
 # before this column existed had unless acl_tags were set (see engine.runner).
 _V3: tuple[str, ...] = ("ALTER TABLE documents ADD COLUMN rights_sha TEXT",)
 
-MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = ((1, _V1), (2, _V2), (3, _V3))
+# V6: curation of what becomes searchable. Kept apart from `documents`, whose rows a
+# full run deletes, so a decision outlives it:
+# - document_quality: why the text of a document looks empty or garbled (cleared
+#   together with its documents row);
+# - document_approvals: documents released from review, so a job in review mode
+#   indexes them;
+# - document_blocks: documents taken out of the index that no run may bring back.
+#
+# The number is above the ones taken on other branches of the same release (4, 5):
+# apply_migrations never goes back for a lower number.
+_V6: tuple[str, ...] = (
+    """
+    CREATE TABLE document_quality (
+      job_id      TEXT NOT NULL,
+      source      TEXT NOT NULL,
+      flags       TEXT NOT NULL,
+      detail      TEXT,
+      run_id      TEXT NOT NULL,
+      flagged_at  TEXT NOT NULL,
+      PRIMARY KEY (job_id, source)
+    )
+    """,
+    """
+    CREATE TABLE document_approvals (
+      job_id       TEXT NOT NULL,
+      source       TEXT NOT NULL,
+      approved_by  TEXT,
+      approved_at  TEXT NOT NULL,
+      PRIMARY KEY (job_id, source)
+    )
+    """,
+    """
+    CREATE TABLE document_blocks (
+      job_id      TEXT NOT NULL,
+      source      TEXT NOT NULL,
+      reason      TEXT,
+      blocked_by  TEXT,
+      blocked_at  TEXT NOT NULL,
+      PRIMARY KEY (job_id, source)
+    )
+    """,
+)
+
+MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = (
+    (1, _V1),
+    (2, _V2),
+    (3, _V3),
+    (6, _V6),
+)
 
 LATEST_VERSION = MIGRATIONS[-1][0]
 

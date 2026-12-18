@@ -244,6 +244,9 @@ is free; `/metrics` follows `QI_METRICS_AUTH`.
 | POST | `/v1/jobs/{id}/pause` · `/resume` | runtime-only scheduling switch |
 | GET | `/v1/jobs/{id}/preview` | what a run would ingest, without running (`limit`) |
 | GET | `/v1/jobs/{id}/documents` | the documents a job tracks and what happened to each (`status`, `q`, `run_id`, `order`, `limit`, `offset`) |
+| GET | `/v1/jobs/{id}/quality` | documents whose extraction looks empty, scanned or garbled ([curation](docs/curation.md)) |
+| POST | `/v1/jobs/{id}/review` | approve or reject documents waiting for review (`sources`, `decision`, `by`, `reason`) |
+| GET · POST · DELETE | `/v1/jobs/{id}/blocks` | the block list: documents removed from the index that no run brings back |
 | GET | `/v1/runs` · `/v1/runs/{id}` | run history with counters, progress and events (`job_id`, `status`, `since`, `limit`) |
 | DELETE | `/v1/runs/{id}` | cooperative abort |
 | DELETE | `/v1/jobs/{id}/runs` | delete a job's run history, optionally for a period (`since`, `until`, `dry_run`, `confirm`) |
@@ -265,7 +268,7 @@ between. The final counters are written when the run ends, as before.
 `GET /v1/jobs/{id}/documents` answers `total` (over the filter), `counts` per
 status (over the whole job) and one page of `items`, each with `source`,
 `rel_path`, `status`, `last_error`, `indexed_at`, `chunk_count`, `size`,
-`media_type` and `last_run_id`. `order` is `path` (default) or `recent`; an
+`media_type`, `last_run_id` and `quality` (the quality flag or `null`). `order` is `path` (default) or `recent`; an
 unknown `status` or `order` is a 422, an unknown job a 404.
 
 `POST /v1/config/validate` takes `{"raw": "<catalog text>"}`, runs it through the
@@ -274,7 +277,8 @@ answers `ok`, `errors` (`job_id`, `field`, `message`) and `jobs`. A catalog with
 errors is still a 200; nothing is written or applied.
 
 `GET /health` lists `features`, what this build offers beyond the original
-surface (`run_progress`, `documents`, `validate`, `delete_runs`, `secret_store`). A client that
+surface (`run_progress`, `documents`, `validate`, `delete_runs`, `quality`,
+`review`, `blocks`, `tables`, `secret_store`). A client that
 talks to several releases checks the list instead of comparing versions.
 
 `DELETE /v1/jobs/{id}/runs` deletes the runs of a job, with their event logs.

@@ -240,7 +240,8 @@ degraded on that basis.
    and `current`; `dry_run` marks a dry run.
 4. `GET /v1/jobs/{id}/documents` — what happened to each file the job tracks:
    `indexed`, `skipped_no_text`, `skipped_too_large`, `skipped_unsupported`,
-   `failed_extract` or `failed_embed`, with the last error. `status=` filters,
+   `failed_extract`, `failed_embed` or `pending_review`, with the last error
+   and the quality flag (`quality`, see [curation.md](curation.md)). `status=` filters,
    `q=` searches the path, `run_id=` lists what one run touched (a file the run
    found unchanged is not touched and is not listed).
 5. `POST /v1/config/validate` with `{"raw": "<catalog text>"}` — whether a

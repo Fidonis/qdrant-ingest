@@ -186,15 +186,28 @@ class StateStore:
             conn.execute(
                 "DELETE FROM documents WHERE job_id = ? AND source = ?", (job_id, source)
             )
+            conn.execute(
+                "DELETE FROM document_quality WHERE job_id = ? AND source = ?", (job_id, source)
+            )
+            # A document that vanished and comes back is new: it is reviewed again.
+            conn.execute(
+                "DELETE FROM document_approvals WHERE job_id = ? AND source = ?",
+                (job_id, source),
+            )
 
     def delete_documents_for_job(self, job_id: str) -> int:
         with self._write() as conn:
             cursor = conn.execute("DELETE FROM documents WHERE job_id = ?", (job_id,))
+            conn.execute("DELETE FROM document_quality WHERE job_id = ?", (job_id,))
             return cursor.rowcount
 
     def delete_documents_for_collection(self, collection: str) -> int:
         with self._write() as conn:
             cursor = conn.execute("DELETE FROM documents WHERE collection = ?", (collection,))
+            conn.execute(
+                "DELETE FROM document_quality WHERE NOT EXISTS (SELECT 1 FROM documents d "
+                "WHERE d.job_id = document_quality.job_id AND d.source = document_quality.source)"
+            )
             return cursor.rowcount
 
     def list_documents(self, job_id: str) -> list[DocumentRow]:
@@ -532,3 +545,151 @@ class StateStore:
             )
             for row in rows
         ]
+
+    # ── curation: quality flags, approvals, blocks ───────────────────────────
+
+    def set_quality(
+        self, job_id: str, source: str, flags: list[str], detail: str | None, run_id: str
+    ) -> None:
+        """Record why a document's text looks wrong; no flags clears the record."""
+        with self._write() as conn:
+            if not flags:
+                conn.execute(
+                    "DELETE FROM document_quality WHERE job_id = ? AND source = ?",
+                    (job_id, source),
+                )
+                return
+            conn.execute(
+                "INSERT OR REPLACE INTO document_quality "
+                "(job_id, source, flags, detail, run_id, flagged_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (job_id, source, ",".join(flags), detail, run_id, now_iso()),
+            )
+
+    def quality_of(self, job_id: str, sources: list[str]) -> dict[str, dict[str, Any]]:
+        """The quality record of each of ``sources`` that has one."""
+        found: dict[str, dict[str, Any]] = {}
+        for start in range(0, len(sources), 500):
+            batch = sources[start : start + 500]
+            marks = ", ".join("?" for _ in batch)
+            rows = self._conn().execute(
+                "SELECT source, flags, detail, flagged_at FROM document_quality "
+                f"WHERE job_id = ? AND source IN ({marks})",
+                [job_id, *batch],
+            ).fetchall()
+            for row in rows:
+                found[row["source"]] = {
+                    "flags": row["flags"].split(","),
+                    "detail": row["detail"],
+                    "flagged_at": row["flagged_at"],
+                }
+        return found
+
+    def list_quality(
+        self, job_id: str, limit: int, offset: int
+    ) -> tuple[int, list[dict[str, Any]]]:
+        """(total, one page) of a job's flagged documents, by path."""
+        total = self._conn().execute(
+            "SELECT COUNT(*) FROM document_quality WHERE job_id = ?", (job_id,)
+        ).fetchone()[0]
+        rows = self._conn().execute(
+            "SELECT q.source, q.flags, q.detail, q.flagged_at, q.run_id, d.rel_path, d.status "
+            "FROM document_quality q LEFT JOIN documents d "
+            "ON d.job_id = q.job_id AND d.source = q.source WHERE q.job_id = ? "
+            "ORDER BY d.rel_path COLLATE NOCASE, q.source LIMIT ? OFFSET ?",
+            (job_id, limit, offset),
+        ).fetchall()
+        return int(total), [
+            {
+                "source": row["source"],
+                "rel_path": row["rel_path"],
+                "status": row["status"],
+                "flags": row["flags"].split(","),
+                "detail": row["detail"],
+                "flagged_at": row["flagged_at"],
+                "run_id": row["run_id"],
+            }
+            for row in rows
+        ]
+
+    def approve_documents(self, job_id: str, sources: list[str], by: str | None) -> int:
+        with self._write() as conn:
+            for source in sources:
+                conn.execute(
+                    "INSERT OR REPLACE INTO document_approvals "
+                    "(job_id, source, approved_by, approved_at) VALUES (?, ?, ?, ?)",
+                    (job_id, source, by, now_iso()),
+                )
+        return len(sources)
+
+    def approve_indexed(self, job_id: str) -> int:
+        """Approve every document of a job that is indexed and has no decision yet.
+
+        Run when a job reviews new documents: what was searchable before review was
+        switched on stays searchable, also through a full run that forgets the state.
+        """
+        with self._write() as conn:
+            cursor = conn.execute(
+                "INSERT OR IGNORE INTO document_approvals "
+                "(job_id, source, approved_by, approved_at) "
+                "SELECT job_id, source, NULL, ? FROM documents "
+                "WHERE job_id = ? AND status = 'indexed'",
+                (now_iso(), job_id),
+            )
+            return cursor.rowcount
+
+    def is_approved(self, job_id: str, source: str) -> bool:
+        row = self._conn().execute(
+            "SELECT 1 FROM document_approvals WHERE job_id = ? AND source = ?", (job_id, source)
+        ).fetchone()
+        return row is not None
+
+    def block_document(
+        self, job_id: str, source: str, reason: str | None, by: str | None
+    ) -> None:
+        """Put a document on the block list and forget it, its embedded documents too."""
+        prefix = source + "!"
+        with self._write() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO document_blocks "
+                "(job_id, source, reason, blocked_by, blocked_at) VALUES (?, ?, ?, ?, ?)",
+                (job_id, source, reason, by, now_iso()),
+            )
+            for table in ("documents", "document_quality", "document_approvals"):
+                conn.execute(
+                    f"DELETE FROM {table} WHERE job_id = ? "
+                    "AND (source = ? OR substr(source, 1, ?) = ?)",
+                    (job_id, source, len(prefix), prefix),
+                )
+
+    def unblock_document(self, job_id: str, source: str) -> bool:
+        with self._write() as conn:
+            cursor = conn.execute(
+                "DELETE FROM document_blocks WHERE job_id = ? AND source = ?", (job_id, source)
+            )
+            return cursor.rowcount > 0
+
+    def sources_with_status(self, job_id: str, status: str) -> set[str]:
+        rows = self._conn().execute(
+            "SELECT source FROM documents WHERE job_id = ? AND status = ?", (job_id, status)
+        ).fetchall()
+        return {row["source"] for row in rows}
+
+    def is_blocked(self, job_id: str, source: str) -> bool:
+        row = self._conn().execute(
+            "SELECT 1 FROM document_blocks WHERE job_id = ? AND source = ?", (job_id, source)
+        ).fetchone()
+        return row is not None
+
+    def blocked_sources(self, job_id: str) -> set[str]:
+        rows = self._conn().execute(
+            "SELECT source FROM document_blocks WHERE job_id = ?", (job_id,)
+        ).fetchall()
+        return {row["source"] for row in rows}
+
+    def list_blocks(self, job_id: str) -> list[dict[str, Any]]:
+        rows = self._conn().execute(
+            "SELECT source, reason, blocked_by, blocked_at FROM document_blocks "
+            "WHERE job_id = ? ORDER BY source",
+            (job_id,),
+        ).fetchall()
+        return [dict(row) for row in rows]

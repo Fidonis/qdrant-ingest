@@ -113,6 +113,7 @@ jobs:
 | `mcp_allow_full` | `false` | may an assistant trigger a full run for this job |
 | `expand_embedded` | `false` | index mail attachments as separate documents |
 | `source_template` | `{scheme}://{label}/{rel_path}` | shape of the payload `source` |
+| `review` | `off` | `off`, `new` or `flagged`: whether new documents wait for approval before they are indexed; see [curation.md](curation.md) |
 | `document_metadata` | `[]` | `date`, `author`: document properties written as payload fields; see [Document date and author](#document-date-and-author) |
 
 Unknown keys are rejected everywhere, so a typo surfaces as a named error

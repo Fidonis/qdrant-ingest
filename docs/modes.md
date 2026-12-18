@@ -123,6 +123,15 @@ The flag defaults to `true` and is valid only for `mode: upsert` (requested or
 taken from the job); any other mode is refused with 422. The MCP tools do not
 offer it.
 
+## Review and blocked documents
+
+Two things can keep a scanned file out of the index in every mode, see
+[curation.md](curation.md): a file on the job's block list is skipped before it
+is extracted, and in review mode a document that was never indexed waits with
+status `pending_review` until it is approved. A blocked or pending file still
+counts as seen, so neither is a reason for the deletion guards or for a vanished
+deletion.
+
 ## Change detection
 
 After `rclone sync` onto a local target the local file carries the *source's*

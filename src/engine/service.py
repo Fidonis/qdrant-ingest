@@ -5,6 +5,7 @@ adapter contains logic of its own.
 """
 
 import contextlib
+import functools
 import logging
 import os
 import threading
@@ -19,6 +20,7 @@ from catalog.schema import JobConfig, LocalSource
 from catalog.secret_store import SecretStore
 from config import APP_VERSION, Settings
 from connections.registry import ConnectionRegistry, UnknownConnectionError
+from engine.curation import Curation
 from engine.locks import LockingRunner, RunRejectedError
 from engine.runner import FullScope, Mode
 from scheduler import IngestScheduler, jobs_to_run_on_startup
@@ -34,7 +36,16 @@ DepProbe = Callable[[], bool]
 # What this build can do beyond the original REST surface, announced in /health so a
 # client (the management panel) can adapt to an older ingester without comparing version
 # numbers. Each entry is added together with the feature it names.
-FEATURES: tuple[str, ...] = ("run_progress", "documents", "validate", "delete_runs")
+FEATURES: tuple[str, ...] = (
+    "run_progress",
+    "documents",
+    "validate",
+    "delete_runs",
+    "quality",
+    "review",
+    "blocks",
+    "tables",
+)
 
 DOCUMENT_ORDERS = ("path", "recent")
 
@@ -564,7 +575,7 @@ class JobEngine:
                 job_id, status=status, query=query, run_id=run_id
             ),
             "counts": self._state.count_documents_by_status(job_id),
-            "items": [
+            "items": self._with_quality(job_id, [
                 {
                     "source": row.source,
                     "rel_path": row.rel_path,
@@ -577,7 +588,7 @@ class JobEngine:
                     "last_run_id": row.last_run_id,
                 }
                 for row in rows
-            ],
+            ]),
         }
 
     def _writer_for_collection(self, collection: str) -> QdrantWriter | None:
@@ -708,3 +719,20 @@ class JobEngine:
             "deps_checked_at": checked_at,
             "features": [*FEATURES, *(["secret_store"] if self._secret_store else [])],
         }
+
+    # ── curation ─────────────────────────────────────────────────────────────
+
+    @functools.cached_property
+    def curation(self) -> Curation:
+        return Curation(
+            self._state,
+            self.get_job,
+            lambda job: self._registry.writer(job.target.connection),
+        )
+
+    def _with_quality(self, job_id: str, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Each document listing entry with its quality flags (None: none)."""
+        found = self._state.quality_of(job_id, [item["source"] for item in items])
+        for item in items:
+            item["quality"] = found.get(item["source"])
+        return items
