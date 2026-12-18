@@ -20,6 +20,7 @@ from qdrant_client.models import (
     FilterSelector,
     MatchAny,
     MatchValue,
+    PayloadSchemaType,
     PointStruct,
     VectorParams,
 )
@@ -224,6 +225,15 @@ class QdrantWriter:
             points_selector=FilterSelector(filter=sweep_filter),
             wait=True,
         )
+
+    def ensure_field_indexes(
+        self, collection: str, fields: Mapping[str, PayloadSchemaType]
+    ) -> None:
+        """Indexes for optional payload fields; idempotent, like the contract ones."""
+        for name, schema in fields.items():
+            self._client.create_payload_index(
+                collection_name=collection, field_name=name, field_schema=schema, wait=True
+            )
 
     # ── reads for probes and reporting ───────────────────────────────────────
 

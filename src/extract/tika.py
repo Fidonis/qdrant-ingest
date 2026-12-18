@@ -65,6 +65,8 @@ class ExtractionResult:
     pages: int | None
     exceptions: list[str] = field(default_factory=list)
     embedded: list[EmbeddedDocument] = field(default_factory=list)
+    # The container's metadata without its text, for the document properties.
+    metadata: dict[str, Any] = field(default_factory=dict)
 
 
 def _ascii_filename(name: str) -> str:
@@ -251,4 +253,5 @@ class TikaClient:
             pages=pages,
             exceptions=exceptions,
             embedded=embedded,
+            metadata={k: v for k, v in container.items() if k not in _CONTENT_KEYS},
         )

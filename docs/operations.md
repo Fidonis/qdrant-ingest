@@ -105,7 +105,7 @@ this bridge", not the open internet.
 | plaintext | `.txt .log .rst .adoc` | direct read | paragraph window |
 | data | `.json .yaml .yml` | direct read, pretty-printed | paragraph window |
 | document | `.pdf .doc .docx .odt .rtf .epub` | Tika `/rmeta/text` | paragraph window |
-| spreadsheet | `.xlsx .xls .ods` / `.csv .tsv` | Tika / direct | row groups with a repeated header |
+| spreadsheet | `.xlsx .xls .ods` / `.csv .tsv` | Tika / direct | row groups with a repeated header; with `chunking.table` one chunk per row, group or sheet ([jobs-yaml.md](jobs-yaml.md#tables)) |
 | presentation | `.pptx .ppt .odp` | Tika | one chunk per slide, deck title prefixed |
 | web | `.html .htm .xml` | Tika | paragraph window |
 | email | `.eml .msg` | Tika | body; attachments with `expand_embedded` |

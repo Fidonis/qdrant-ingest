@@ -142,7 +142,8 @@ re-download everything with fresh modtimes. Without it, that would re-embed
 the entire corpus — metered and rate-limited.
 
 Stage 4 covers `params_sha = sha256(model, strategy, words, overlap,
-CHUNKER_VERSION, tika options, sheet rows, …)`. Raising `words` from 400 to
+CHUNKER_VERSION, tika options, sheet rows, …)`, extended by `chunking.table`
+and `document_metadata` only when a job sets them. Raising `words` from 400 to
 512 therefore re-chunks the corpus correctly on the next run, with no manual
 full reindex.
 

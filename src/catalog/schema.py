@@ -303,10 +303,34 @@ class ScheduleConfig(_StrictModel):
         return self.cron is None and self.every is None
 
 
+class TableConfig(_StrictModel):
+    """Row-aware chunking of CSV, TSV and spreadsheet files (see chunk.table).
+
+    Absent, tables are chunked as before: fixed row groups under the first line.
+    """
+
+    # auto: the first row among the top rows that reads like column labels;
+    # first_row: always the first row; none: the table has no header.
+    header: Literal["auto", "first_row", "none"] = "auto"
+    # row: one chunk per data row; group: one per value of `group_by`;
+    # sheet: one per sheet, split at chunking.words with the header repeated.
+    unit: Literal["row", "group", "sheet"] = "row"
+    group_by: str | None = Field(default=None, min_length=1)
+
+    @model_validator(mode="after")
+    def _group_needs_key(self) -> "TableConfig":
+        if self.unit == "group" and self.group_by is None:
+            raise ValueError("table.unit 'group' needs table.group_by, the key column")
+        if self.unit != "group" and self.group_by is not None:
+            raise ValueError("table.group_by applies to table.unit 'group' only")
+        return self
+
+
 class ChunkingConfig(_StrictModel):
     strategy: Literal["auto", "markdown", "paragraph", "sheet_rows", "slide"] = "auto"
     words: int = Field(default=400, ge=1)
     overlap: int = Field(default=50, ge=0)
+    table: TableConfig | None = None
 
     @model_validator(mode="after")
     def _overlap_below_words(self) -> "ChunkingConfig":
@@ -319,6 +343,13 @@ class EmbeddingConfig(_StrictModel):
     # None falls back to QI_EMBEDDING_MODEL / QI_EMBED_BATCH_SIZE at load time.
     model: str | None = None
     batch_size: int | None = Field(default=None, ge=1)
+
+
+# Payload fields written for table chunks when chunking.table is set, and for
+# documents when document_metadata names them. Only then may extra_payload not use
+# the names, so a catalog written before they existed keeps loading.
+TABLE_PAYLOAD_KEYS = frozenset({"table_sheet", "table_row", "table_group"})
+METADATA_PAYLOAD_KEYS: dict[str, str] = {"date": "document_date", "author": "document_author"}
 
 
 class SafetyConfig(_StrictModel):
@@ -343,6 +374,29 @@ class JobConfig(_StrictModel):
     mcp_allow_full: bool = False
     expand_embedded: bool = False
     source_template: str = "{scheme}://{label}/{rel_path}"
+    # Document properties written as filterable payload fields: `date` becomes
+    # document_date, `author` document_author (the sender of a mail).
+    document_metadata: list[Literal["date", "author"]] = Field(default_factory=list)
+
+    @field_validator("document_metadata")
+    @classmethod
+    def _unique_metadata(cls, value: list[str]) -> list[str]:
+        if len(set(value)) != len(value):
+            raise ValueError("document_metadata names a field twice")
+        return value
+
+    @model_validator(mode="after")
+    def _optional_fields_free(self) -> "JobConfig":
+        taken = set(self.target.extra_payload)
+        clashes = {METADATA_PAYLOAD_KEYS[name] for name in self.document_metadata} & taken
+        if self.chunking.table is not None:
+            clashes |= TABLE_PAYLOAD_KEYS & taken
+        if clashes:
+            raise ValueError(
+                "extra_payload may not set fields this job writes itself: "
+                + ", ".join(sorted(clashes))
+            )
+        return self
 
     @field_validator("source_template")
     @classmethod

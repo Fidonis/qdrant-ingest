@@ -27,14 +27,23 @@ from chunk import chunk_paragraphs
 from config import Settings
 from embed.client import EmbedderProtocol, EmbeddingUnavailableError
 from engine.guards import check_vanished_deletion
-from engine.modes import access_sha, job_params_sha, sha256_file, sha256_text
+from engine.modes import (
+    access_sha,
+    job_params_sha,
+    sha256_file,
+    sha256_text,
+    with_option_params,
+)
+from engine.options import option_payloads
 from engine.progress import DEFAULT_INTERVAL, ProgressFlusher
 from extract import ProcessedFile, TikaClient, TikaError, process_file
+from extract.tables import apply_table_options, is_table_file
 from sources import ScannedFile, scan_tree, sync_job
 from sources.rclone import SyncResult
 from state import DocumentRow, RunRow, StateStore, now_iso
 from state.models import RunTrigger
 from store import QdrantWriter, point_id
+from store.indexes import option_index_fields
 
 log = logging.getLogger("engine")
 
@@ -216,7 +225,12 @@ class JobRunner:
             self._warn_unused_rules(job, run, files)
         progress.phase("embedding")
 
-        params_sha = job_params_sha(job, settings)
+        if not dry_run:
+            writer.ensure_field_indexes(collection, option_index_fields(job))
+        base_sha = job_params_sha(job, settings)
+        # chunking.table changes the chunks of tables only: other files keep their hash.
+        params_sha = with_option_params(base_sha, job, tables=False)
+        table_params_sha = with_option_params(base_sha, job)
         max_bytes = job.filters.max_file_bytes or settings.max_file_bytes
 
         known_sources: set[str] = set()
@@ -246,7 +260,7 @@ class JobRunner:
                 run,
                 file,
                 source,
-                params_sha,
+                table_params_sha if is_table_file(file.rel_path) else params_sha,
                 max_bytes,
                 model,
                 vector_dim,
@@ -414,6 +428,7 @@ class JobRunner:
             processed = process_file(
                 file.abs_path, file.rel_path, job.chunking, self._settings, self._tika
             )
+            processed = apply_table_options(processed, file.rel_path, job.chunking)
         except TikaError as exc:
             run.docs_failed += 1
             if not dry_run:
@@ -566,6 +581,7 @@ class JobRunner:
 
         file_mtime_iso = datetime.fromtimestamp(file.mtime_ns / 1e9, tz=UTC).isoformat()
         ingested_at = now_iso()
+        extras = option_payloads(job, processed, len(chunks))
         # From the scanned file, not rel_path: an embedded document takes the
         # rights of its container.
         access = job.target.access_payload(file.rel_path)
@@ -593,6 +609,7 @@ class JobRunner:
                 "embedding_model": model,
             }
             payload.update(access)
+            payload.update(extras[index])
             payload.update(job.target.extra_payload)
             points.append(
                 PointStruct(id=point_id(job.id, source, index), vector=vector, payload=payload)
