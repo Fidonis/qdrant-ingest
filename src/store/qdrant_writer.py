@@ -172,7 +172,7 @@ class QdrantWriter:
         collection: str,
         job_id: str,
         sources: Sequence[str],
-        access: Mapping[str, list[str]],
+        access: Mapping[str, object],
         managed: Sequence[str],
     ) -> None:
         """Rewrite the access fields of every point of ``sources``.

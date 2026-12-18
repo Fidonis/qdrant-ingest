@@ -11,6 +11,7 @@ say.
 
 import hashlib
 import json
+from collections.abc import Mapping
 from pathlib import Path
 
 from catalog.schema import JobConfig
@@ -59,7 +60,7 @@ def job_params_sha(job: JobConfig, settings: Settings) -> str:
     return sha256_bytes("|".join(parts).encode("utf-8"))
 
 
-def access_sha(access: dict[str, list[str]]) -> str | None:
+def access_sha(access: Mapping[str, object]) -> str | None:
     """Hash of a document's access fields; None when it has none.
 
     None matches the empty ``rights_sha`` of rows written before the column

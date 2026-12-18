@@ -18,11 +18,11 @@ import uuid
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from qdrant_client.models import PointStruct
 
-from catalog.schema import ACCESS_FIELDS, JobConfig, LocalSource
+from catalog.schema import ACCESS_FIELDS, FiltersConfig, JobConfig, LocalSource
 from chunk import chunk_paragraphs
 from config import Settings
 from embed.client import EmbedderProtocol, EmbeddingUnavailableError
@@ -31,6 +31,7 @@ from engine.modes import access_sha, job_params_sha, sha256_file, sha256_text
 from engine.progress import DEFAULT_INTERVAL, ProgressFlusher
 from extract import ProcessedFile, TikaClient, TikaError, process_file
 from sources import ScannedFile, scan_tree, sync_job
+from sources.native import NativeItems, is_native, load_items
 from sources.rclone import SyncResult
 from state import DocumentRow, RunRow, StateStore, now_iso
 from state.models import RunTrigger
@@ -71,6 +72,8 @@ class JobRunner:
         # Documents whose access fields a run rewrote without re-embedding,
         # per run id; reported as one event when the scan ends.
         self._access_updates: dict[str, int] = {}
+        # Per-document fields of a native source (sources.native), per run id.
+        self._run_items: dict[str, NativeItems] = {}
 
     # ── public entry ─────────────────────────────────────────────────────────
 
@@ -126,6 +129,7 @@ class JobRunner:
             run.status = "failed"
             run.error = f"{type(exc).__name__}: {exc}"
             self._state.add_event(run.run_id, "error", run.error)
+        self._run_items.pop(run.run_id, None)
 
         if run.status == "running":
             run.status = "success"
@@ -186,6 +190,15 @@ class JobRunner:
                 return
             progress.phase("scanning")
 
+        if is_native(job.source):
+            # What the cache cannot carry: current name and path, mail headers and
+            # the rights a source derives. Read even when the sync was skipped.
+            items = load_items(job, settings)
+            self._run_items[run.run_id] = items
+            for message in items.warnings:
+                log.warning("[%s] rights: %s", job.id, message)
+                self._state.add_event(run.run_id, "warning", f"rights: {message}")
+
         # Phase 2: embedding probe and collection preparation.
         assert job.embedding.model is not None  # guaranteed by the loader
         model = job.embedding.model
@@ -210,7 +223,9 @@ class JobRunner:
             if isinstance(job.source, LocalSource)
             else Path(settings.cache_dir) / job.source.label
         )
-        files = scan_tree(scan_root, job.filters)
+        # A native source applies the filters to the real paths while it syncs;
+        # its cache holds documents by id, which the patterns would not match.
+        files = scan_tree(scan_root, FiltersConfig() if is_native(job.source) else job.filters)
         run.files_seen = len(files)
         if files and delete_vanished:  # a batch caller feeds only part of the tree
             self._warn_unused_rules(job, run, files)
@@ -278,6 +293,26 @@ class JobRunner:
 
         if not dry_run:
             writer.upsert_meta(collection, model, vector_dim)
+
+    def _access_payload(self, job: JobConfig, run: RunRow, rel_path: str) -> dict[str, Any]:
+        """The fields of a file that change without re-embedding.
+
+        The access fields from the catalog, overlaid for a native source with
+        the fields it keeps per document (current name and path, mail headers,
+        derived rights). They share one hash, so a renamed file or a changed
+        permission is rewritten in place.
+        """
+        access: dict[str, Any] = dict(job.target.access_payload(rel_path))
+        items = self._run_items.get(run.run_id)
+        if items is not None:
+            access.update(items.overlay(rel_path))
+        return access
+
+    def _display_name(self, run: RunRow, rel_path: str) -> str:
+        """The name extraction sees: a native source's real file name, if it has one."""
+        items = self._run_items.get(run.run_id)
+        name = items.fields.get(rel_path, {}).get("item_name") if items is not None else None
+        return name if isinstance(name, str) and name else rel_path
 
     def _warn_unused_rules(
         self, job: JobConfig, run: RunRow, files: Sequence[ScannedFile]
@@ -412,7 +447,11 @@ class JobRunner:
 
         try:
             processed = process_file(
-                file.abs_path, file.rel_path, job.chunking, self._settings, self._tika
+                file.abs_path,
+                self._display_name(run, file.rel_path),
+                job.chunking,
+                self._settings,
+                self._tika,
             )
         except TikaError as exc:
             run.docs_failed += 1
@@ -568,7 +607,7 @@ class JobRunner:
         ingested_at = now_iso()
         # From the scanned file, not rel_path: an embedded document takes the
         # rights of its container.
-        access = job.target.access_payload(file.rel_path)
+        access = self._access_payload(job, run, file.rel_path)
         file_name = rel_path.rsplit("/", 1)[-1]
         points = []
         for index, (chunk, vector) in enumerate(zip(chunks, vectors, strict=True)):
@@ -640,7 +679,7 @@ class JobRunner:
         A row that is not indexed is reconciled as well: it may have points of
         an earlier version. Without any, the write matches nothing.
         """
-        access = job.target.access_payload(file.rel_path)
+        access = self._access_payload(job, run, file.rel_path)
         sha = access_sha(access)
         if state_row.rights_sha == sha:
             return
@@ -649,7 +688,8 @@ class JobRunner:
         if dry_run:
             return
         sources = [source, *sorted(self._embedded_sources_in_state(job, source))]
-        writer.set_access(job.target.collection, job.id, sources, access, ACCESS_FIELDS)
+        managed = (*ACCESS_FIELDS, *getattr(job.source, "item_fields", ()))
+        writer.set_access(job.target.collection, job.id, sources, access, managed)
         for each in sources:
             row = state_row if each == source else self._state.get_document(job.id, each)
             if row is not None:

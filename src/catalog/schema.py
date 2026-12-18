@@ -7,6 +7,7 @@ silently ignored setting.
 
 import re
 import unicodedata
+from datetime import date
 from typing import Annotated, ClassVar, Literal
 
 from pydantic import (
@@ -42,6 +43,11 @@ _EVERY_FACTORS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
 
 class _StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+
+# A person or group as the consumer compares it: exactly, so stray blanks would
+# silently match nobody.
+AclName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 
 # ── Sources ───────────────────────────────────────────────────────────────────
@@ -156,6 +162,139 @@ class HttpSource(_SourceBase):
     url: str = Field(min_length=1)
 
 
+# ── Sources read by the ingester itself (no rclone) ───────────────────────────
+
+
+def _plain_folder(value: str) -> str:
+    folder = unicodedata.normalize("NFC", value.strip("/"))
+    if folder and any(part in ("", ".", "..") for part in folder.split("/")):
+        raise ValueError("folder must be a plain relative path without '.' or '..'")
+    return folder
+
+
+class _NativeSourceBase(_SourceBase):
+    """A source the ingester reads through the system's own API.
+
+    Its files land in the cache landing zone like an rclone sync, so the scan,
+    the change detection and the deletion of vanished documents stay the same.
+    ``item_fields`` are payload fields the source writes per document; they are
+    rewritten in place when they change, like the access fields.
+    """
+
+    item_fields: ClassVar[tuple[str, ...]] = ()
+
+    @field_validator("rclone_flags")
+    @classmethod
+    def _no_rclone_flags(cls, value: list[str]) -> list[str]:
+        if value:
+            raise ValueError("rclone_flags apply to rclone sources only")
+        return value
+
+
+class GraphRightsConfig(_StrictModel):
+    """Derive document rights from the item permissions in Microsoft 365."""
+
+    provider: Literal["graph"]
+    # Entra group object id, or "sharepoint:<SharePoint group name>" ->
+    # identity provider group. A group that grants reading and is missing here
+    # makes the document readable by nobody.
+    group_map: dict[str, AclName] = Field(default_factory=dict)
+    # Permissions of unchanged items are read again after this many hours;
+    # items the delta query reports as changed are read at every run.
+    refresh_hours: float = Field(default=24.0, gt=0)
+    # Ask the delta query to report sharing changes as well. Microsoft documents
+    # that this needs Sites.FullControl.All, so it is off unless asked for.
+    track_sharing_changes: bool = False
+
+
+class _GraphSourceBase(_NativeSourceBase):
+    secret_fields: ClassVar[frozenset[str]] = frozenset({"certificate"})
+    item_fields: ClassVar[tuple[str, ...]] = ("item_name", "item_path", "web_url")
+
+    tenant_id: str = Field(min_length=1)
+    client_id: str = Field(min_length=1)
+    # PEM with the private key and the certificate of the app registration.
+    certificate: SecretRef
+    # Folder below the drive root; empty reads the whole drive.
+    folder: str = ""
+    rights: GraphRightsConfig | None = None
+    graph_url: str = "https://graph.microsoft.com"
+    login_url: str = "https://login.microsoftonline.com"
+    timeout_seconds: float = Field(default=60.0, gt=0)
+
+    @field_validator("folder")
+    @classmethod
+    def _plain_relative_folder(cls, value: str) -> str:
+        return _plain_folder(value)
+
+    @field_validator("graph_url", "login_url")
+    @classmethod
+    def _https_only(cls, value: str) -> str:
+        if not value.startswith("https://"):
+            raise ValueError("Microsoft Graph is reached over https only")
+        return value.rstrip("/")
+
+
+class SharepointSource(_GraphSourceBase):
+    type: Literal["sharepoint"]
+    # "<host>:/sites/<name>" or a site id.
+    site: str = ""
+    # Name of the document library; empty takes the site's default library.
+    library: str = ""
+    # The drive id instead of site and library.
+    drive_id: str = ""
+
+    @model_validator(mode="after")
+    def _site_or_drive(self) -> "SharepointSource":
+        if not self.site and not self.drive_id:
+            raise ValueError("a sharepoint source needs site or drive_id")
+        if self.drive_id and (self.site or self.library):
+            raise ValueError("drive_id excludes site and library")
+        return self
+
+
+class OnedriveSource(_GraphSourceBase):
+    type: Literal["onedrive"]
+    # User principal name or object id of the drive's owner.
+    user: str = Field(min_length=1)
+
+
+class ImapSource(_NativeSourceBase):
+    secret_fields: ClassVar[frozenset[str]] = frozenset({"password"})
+    item_fields: ClassVar[tuple[str, ...]] = ("document_date", "document_author", "mail_folder")
+
+    type: Literal["imap"]
+    host: str = Field(min_length=1)
+    # tls: TLS from the first byte (port 993); starttls: upgrade on port 143.
+    # There is no unencrypted mode.
+    security: Literal["tls", "starttls"] = "tls"
+    port: int | None = Field(default=None, ge=1, le=65535)
+    user: str = Field(min_length=1)
+    password: SecretRef = Field(alias="pass")
+    folders: list[str] = Field(default_factory=lambda: ["INBOX"], min_length=1)
+    # Only mails received on or after this day.
+    since: date | None = None
+    timeout_seconds: float = Field(default=60.0, gt=0)
+
+    @field_validator("folders")
+    @classmethod
+    def _unique_folders(cls, value: list[str]) -> list[str]:
+        if any(not folder.strip() for folder in value):
+            raise ValueError("folders must not contain an empty name")
+        if len(set(value)) != len(value):
+            raise ValueError("folders names a folder twice")
+        return value
+
+    @property
+    def effective_port(self) -> int:
+        if self.port is not None:
+            return self.port
+        return 993 if self.security == "tls" else 143
+
+
+NATIVE_SOURCE_TYPES = (SharepointSource, OnedriveSource, ImapSource)
+
+
 SourceConfig = Annotated[
     S3Source
     | WebdavSource
@@ -165,7 +304,10 @@ SourceConfig = Annotated[
     | LocalSource
     | GdriveSource
     | AzureBlobSource
-    | HttpSource,
+    | HttpSource
+    | SharepointSource
+    | OnedriveSource
+    | ImapSource,
     Field(discriminator="type"),
 ]
 
@@ -178,11 +320,6 @@ class FiltersConfig(_StrictModel):
     include: list[str] = Field(default_factory=list)
     exclude: list[str] = Field(default_factory=list)
     max_file_bytes: int | None = Field(default=None, ge=1)
-
-
-# A person or group as the consumer compares it: exactly, so stray blanks would
-# silently match nobody.
-AclName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 
 class AclRule(_StrictModel):
@@ -321,6 +458,10 @@ class EmbeddingConfig(_StrictModel):
     batch_size: int | None = Field(default=None, ge=1)
 
 
+# Payload fields written for documents when document_metadata names them.
+METADATA_PAYLOAD_KEYS: dict[str, str] = {"date": "document_date", "author": "document_author"}
+
+
 class SafetyConfig(_StrictModel):
     max_delete_ratio: float = Field(default=0.25, ge=0.0, le=1.0)
     empty_source_guard: bool = True
@@ -343,6 +484,47 @@ class JobConfig(_StrictModel):
     mcp_allow_full: bool = False
     expand_embedded: bool = False
     source_template: str = "{scheme}://{label}/{rel_path}"
+    # Document properties written as filterable payload fields: `date` becomes
+    # document_date, `author` document_author (the sender of a mail).
+    document_metadata: list[Literal["date", "author"]] = Field(default_factory=list)
+
+    @field_validator("document_metadata")
+    @classmethod
+    def _unique_metadata(cls, value: list[str]) -> list[str]:
+        if len(set(value)) != len(value):
+            raise ValueError("document_metadata names a field twice")
+        return value
+
+    @model_validator(mode="after")
+    def _native_source_rules(self) -> "JobConfig":
+        source = self.source
+        if not isinstance(source, NATIVE_SOURCE_TYPES):
+            return self
+        if self.target.acl_rules:
+            raise ValueError(
+                f"acl_rules do not apply to {source.type} sources: their documents are "
+                "stored by id, not by folder"
+            )
+        clashes = set(source.item_fields) & set(self.target.extra_payload)
+        if clashes:
+            raise ValueError(
+                f"extra_payload may not override fields the {source.type} source writes: "
+                + ", ".join(sorted(clashes))
+            )
+        if isinstance(source, ImapSource) and (self.filters.include or self.filters.exclude):
+            raise ValueError("an imap source selects mails with folders and since, not filters")
+        if getattr(source, "rights", None) is not None:
+            if self.target.acl_users or self.target.acl_groups:
+                raise ValueError(
+                    "acl_users and acl_groups and a rights provider exclude each other; "
+                    "the provider derives them per document"
+                )
+            if self.mode == "append":
+                raise ValueError(
+                    "a rights provider needs mode upsert or full: append never updates "
+                    "the rights of indexed documents"
+                )
+        return self
 
     @field_validator("source_template")
     @classmethod
