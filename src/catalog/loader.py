@@ -244,6 +244,25 @@ def _cross_job_issues(jobs: list[JobConfig], settings: Settings) -> list[Catalog
         elif previous is None:
             connection_by_collection[job.target.collection] = (connection, job.id)
 
+    # Hybrid retrieval is a property of the collection (its sparse vector is
+    # declared when it is created), so its jobs must agree on it.
+    hybrid_by_collection: dict[str, tuple[bool, str]] = {}
+    for job in enabled:
+        hybrid = job.target.hybrid
+        previous_hybrid = hybrid_by_collection.get(job.target.collection)
+        if previous_hybrid is not None and previous_hybrid[0] != hybrid:
+            issues.append(
+                CatalogIssue(
+                    job.id,
+                    "target.hybrid",
+                    f"collection '{job.target.collection}' is served with hybrid: "
+                    f"{str(previous_hybrid[0]).lower()} by job '{previous_hybrid[1]}'; "
+                    "every job of a collection must set the same value",
+                )
+            )
+        elif previous_hybrid is None:
+            hybrid_by_collection[job.target.collection] = (hybrid, job.id)
+
     return issues
 
 

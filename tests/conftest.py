@@ -17,6 +17,7 @@ from catalog.schema import JobConfig
 from config import Settings
 from engine import JobRunner, LockingRunner
 from engine.service import JobEngine
+from engine.tuning import TuningService
 from extract import TikaClient
 from mcp_app import build_mcp_server
 from sources.rclone import SyncResult
@@ -66,6 +67,7 @@ class EngineHarness:
     tika: FakeTika
     runner: JobRunner
     docs_dir: Path
+    tika_client: TikaClient
 
     def write_doc(self, rel: str, content: str) -> Path:
         path = self.docs_dir / rel
@@ -133,6 +135,7 @@ def engine(tmp_path: Path, fake_tika: FakeTika) -> Iterator[EngineHarness]:
         tika=fake_tika,
         runner=runner,
         docs_dir=docs_dir,
+        tika_client=tika_client,
     )
     yield harness
     state.close()
@@ -203,6 +206,13 @@ def api(engine: EngineHarness, tmp_path: Path) -> Iterator[ApiHarness]:
         },
         environ={"QI_SECRET_WEBDAV": "davpass"},
         metrics_hook=metrics.record_run,
+        tuning=TuningService(
+            settings,
+            engine.tika_client,
+            lambda _model: engine.embeddings,
+            registry.writer,
+            registry.names,
+        ),
     )
     app = create_rest_app(settings, job_engine, metrics)
     harness = ApiHarness(

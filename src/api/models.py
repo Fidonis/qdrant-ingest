@@ -1,8 +1,10 @@
 """Request bodies of the REST control plane."""
 
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
+
+from engine.tuning import MAX_SAMPLE_FILES, MAX_TTL_SECONDS, MIN_TTL_SECONDS
 
 
 class ValidateRequest(BaseModel):
@@ -25,3 +27,37 @@ class RunRequest(BaseModel):
     # `false` skips the deletion phase of an `upsert` run: documents are added and
     # replaced, nothing that is missing from the scan is removed.
     delete_vanished: bool = True
+
+
+class ChunkingVariant(BaseModel):
+    """A chunking variant: every field optional, checked once merged with the job's."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    strategy: Literal["auto", "markdown", "paragraph", "sheet_rows", "slide"] | None = None
+    words: int | None = Field(default=None, ge=1)
+    overlap: int | None = Field(default=None, ge=0)
+
+    def overrides(self) -> dict[str, Any]:
+        return self.model_dump(exclude_none=True)
+
+
+class _SampleRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    # Paths relative to the job's source root, as the documents listing names them.
+    # Empty: `sample` files spread over the job's scan.
+    files: list[str] = Field(default_factory=list, max_length=MAX_SAMPLE_FILES)
+    sample: int = Field(default=3, ge=1, le=MAX_SAMPLE_FILES)
+    # Laid over the job's chunking; fields left out keep the job's value.
+    chunking: ChunkingVariant | None = None
+
+
+class ChunkPreviewRequest(_SampleRequest):
+    # Chunks returned per file; chunk_count still counts all of them.
+    max_chunks: int = Field(default=50, ge=1, le=500)
+
+
+class SandboxRequest(_SampleRequest):
+    job_id: str
+    ttl_seconds: int = Field(default=3600, ge=MIN_TTL_SECONDS, le=MAX_TTL_SECONDS)

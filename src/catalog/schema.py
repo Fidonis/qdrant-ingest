@@ -224,6 +224,10 @@ class TargetConfig(_StrictModel):
     acl_groups: list[AclName] = Field(default_factory=list)
     acl_rules: list[AclRule] = Field(default_factory=list)
     extra_payload: dict[str, JsonValue] = Field(default_factory=dict)
+    # Write a sparse vector (text-sparse) next to the dense one, for hybrid
+    # retrieval. A property of the collection: it is set when the collection is
+    # created, and every job serving the collection must agree on it.
+    hybrid: bool = False
 
     @field_validator("acl_rules")
     @classmethod

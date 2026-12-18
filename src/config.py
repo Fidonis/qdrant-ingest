@@ -95,6 +95,12 @@ class Settings(BaseSettings):
     oidc_audience: str = "mcp-qdrant-ingest"
     oidc_operator_role: str = "qdrant-ingest-operator"
     oidc_jwks_cache_ttl: int = 3600
+    # Internal addresses for the signing keys, for a container without a route to
+    # the public issuer URL. Only the prefixed names: a stack may define an
+    # unprefixed OIDC_JWKS_URL for other services, with a certificate this
+    # container may not trust, and that must not switch the feature on unasked.
+    oidc_jwks_url: str = Field(default="", validation_alias="QI_OIDC_JWKS_URL")
+    oidc_discovery_url: str = Field(default="", validation_alias="QI_OIDC_DISCOVERY_URL")
 
     # Data directories — fixed container paths, overridable for tests
     state_dir: str = "/data/state"

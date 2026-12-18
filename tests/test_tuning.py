@@ -1,0 +1,179 @@
+"""Chunk preview and sandbox ingest for tuning the chunking of a job."""
+
+import time
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+from engine.tuning import SANDBOX_PREFIX, TuningService
+
+from conftest import AUTH, ApiHarness
+
+
+def _start(api: ApiHarness, **job: Any) -> None:
+    api.write_jobs_yaml(api.default_job(**job))
+    api.engine.startup(fire_startup_runs=False)
+    api.env.write_doc("a/guide.md", "# Guide\n\n" + "one two three four five six. " * 20)
+    api.env.write_doc("b/notes.txt", "alpha beta gamma.\n\ndelta epsilon zeta.")
+
+
+def _wait_sandbox(api: ApiHarness, sandbox_id: str) -> dict[str, Any]:
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        body: dict[str, Any] = api.client.get(f"/v1/sandbox/{sandbox_id}", headers=AUTH).json()
+        if body["status"] != "building":
+            return body
+        time.sleep(0.02)
+    raise AssertionError("sandbox did not finish")
+
+
+# ── preview ──────────────────────────────────────────────────────────────────
+
+
+def test_preview_returns_chunks_and_writes_nothing(api: ApiHarness) -> None:
+    _start(api)
+    response = api.client.post(
+        "/v1/jobs/job-a/chunk-preview",
+        headers=AUTH,
+        json={"files": ["a/guide.md"], "chunking": {"words": 30, "overlap": 5}},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["chunking"]["words"] == 30
+    entry = body["files"][0]
+    assert entry["status"] == "ok"
+    assert entry["extraction"] == "native"
+    assert entry["chunk_count"] == len(entry["chunks"]) > 1
+    first = entry["chunks"][0]
+    assert first["chars"] == len(first["text"])
+    assert first["words"] <= 30 + 2  # heading words are re-prepended
+    assert body["summary"]["chunks"] == entry["chunk_count"]
+    # Nothing embedded, nothing written, no state, no run.
+    assert api.env.embeddings.calls == 0
+    assert api.env.qdrant.collections == {}
+    assert api.env.state.list_documents("job-a") == []
+    assert api.env.state.list_runs(job_id="job-a") == []
+
+
+def test_preview_samples_the_scan_without_a_file_list(api: ApiHarness) -> None:
+    _start(api)
+    body = api.client.post(
+        "/v1/jobs/job-a/chunk-preview", headers=AUTH, json={"sample": 5}
+    ).json()
+    assert sorted(entry["rel_path"] for entry in body["files"]) == ["a/guide.md", "b/notes.txt"]
+
+
+def test_preview_reads_only_files_of_the_job(api: ApiHarness) -> None:
+    _start(api)
+    for name in ["../../etc/passwd", "missing.md"]:
+        response = api.client.post(
+            "/v1/jobs/job-a/chunk-preview", headers=AUTH, json={"files": [name]}
+        )
+        assert response.status_code == 422, name
+
+
+def test_preview_refuses_an_invalid_variant(api: ApiHarness) -> None:
+    _start(api)
+    response = api.client.post(
+        "/v1/jobs/job-a/chunk-preview", headers=AUTH, json={"chunking": {"words": 10}}
+    )
+    # The job's overlap (50) is not below 10 words.
+    assert response.status_code == 422
+    assert "overlap" in response.json()["detail"]
+
+
+def test_preview_of_a_job_without_files_is_a_conflict(api: ApiHarness) -> None:
+    api.write_jobs_yaml(api.default_job())
+    api.engine.startup(fire_startup_runs=False)
+    response = api.client.post("/v1/jobs/job-a/chunk-preview", headers=AUTH, json={})
+    assert response.status_code == 409
+
+
+# ── sandbox ──────────────────────────────────────────────────────────────────
+
+
+def test_a_sandbox_holds_the_sample_with_the_jobs_rights(api: ApiHarness) -> None:
+    _start(api, target={"collection": "col-a", "acl_tags": ["team:qa"], "acl_groups": ["/team"]})
+    api.env.writer.write_meta_record(
+        "col-a", {"embedding_model": "test-model", "vector_dimension": 8, "data_class": "personal"}
+    )
+    response = api.client.post(
+        "/v1/sandbox",
+        headers=AUTH,
+        json={"job_id": "job-a", "chunking": {"words": 30, "overlap": 0}, "ttl_seconds": 600},
+    )
+    assert response.status_code == 202, response.text
+    created = response.json()
+    assert created["status"] == "building"
+    assert created["collection"] == SANDBOX_PREFIX + created["id"]
+    assert created["data_class"] == "personal"
+
+    done = _wait_sandbox(api, created["id"])
+    assert done["status"] == "ready", done
+    assert done["documents"] == 2
+    payloads = api.env.qdrant.payloads(created["collection"])
+    assert len(payloads) == done["chunks"] > 0
+    assert all(p["acl_groups"] == ["/team"] and p["acl_tags"] == ["team:qa"] for p in payloads)
+    assert all(p["ingest_job"] == "job-a" for p in payloads)
+    # The job's own collection and state are untouched.
+    assert "col-a" not in api.env.qdrant.collections
+    assert api.env.state.list_documents("job-a") == []
+    listed = api.client.get("/v1/sandbox", headers=AUTH).json()
+    assert [entry["id"] for entry in listed] == [created["id"]]
+
+
+def test_a_sandbox_of_a_hybrid_job_is_hybrid(api: ApiHarness) -> None:
+    _start(api, target={"collection": "col-a", "hybrid": True})
+    created = api.client.post("/v1/sandbox", headers=AUTH, json={"job_id": "job-a"}).json()
+    assert _wait_sandbox(api, created["id"])["status"] == "ready"
+    assert api.env.writer.has_sparse_vector(created["collection"])
+
+
+def test_deleting_a_sandbox_removes_collection_and_record(api: ApiHarness) -> None:
+    _start(api)
+    created = api.client.post("/v1/sandbox", headers=AUTH, json={"job_id": "job-a"}).json()
+    _wait_sandbox(api, created["id"])
+    response = api.client.delete(f"/v1/sandbox/{created['id']}", headers=AUTH)
+    assert response.status_code == 200
+    assert created["collection"] not in api.env.qdrant.collections
+    assert api.client.get(f"/v1/sandbox/{created['id']}", headers=AUTH).status_code == 404
+    assert api.client.get("/v1/sandbox", headers=AUTH).json() == []
+
+
+def test_expired_sandboxes_are_swept(api: ApiHarness) -> None:
+    _start(api)
+    tuning = api.engine.tuning
+    assert isinstance(tuning, TuningService)
+    created = api.client.post(
+        "/v1/sandbox", headers=AUTH, json={"job_id": "job-a", "ttl_seconds": 60}
+    ).json()
+    _wait_sandbox(api, created["id"])
+    assert tuning.cleanup() == 0
+
+    later = datetime.now(tz=UTC) + timedelta(seconds=120)
+    tuning._clock = lambda: later  # noqa: SLF001 - the sweep's notion of now
+    assert tuning.cleanup() == 1
+    assert created["collection"] not in api.env.qdrant.collections
+    assert tuning.list_sandboxes() == []
+
+
+def test_a_ttl_out_of_range_is_refused(api: ApiHarness) -> None:
+    _start(api)
+    for ttl in (10, 10 * 86_400):
+        response = api.client.post(
+            "/v1/sandbox", headers=AUTH, json={"job_id": "job-a", "ttl_seconds": ttl}
+        )
+        assert response.status_code == 422
+
+
+def test_health_announces_preview_and_sandbox(api: ApiHarness) -> None:
+    features = api.client.get("/health").json()["features"]
+    assert {"chunk_preview", "sandbox", "hybrid", "page_numbers"} <= set(features)
+
+
+def test_a_hybrid_sandbox_needs_the_bm25_model(api: ApiHarness) -> None:
+    _start(api, target={"collection": "col-a", "hybrid": True})
+    api.env.qdrant.version = "1.14.1"
+    response = api.client.post("/v1/sandbox", headers=AUTH, json={"job_id": "job-a"})
+    assert response.status_code == 409
+    assert "1.15.3" in response.json()["detail"]
+    assert api.client.get("/v1/sandbox", headers=AUTH).json() == []

@@ -24,6 +24,7 @@ from qdrant_client.models import PointStruct
 
 from catalog.schema import ACCESS_FIELDS, JobConfig, LocalSource
 from chunk import chunk_paragraphs
+from chunk.pages import page_ranges
 from config import Settings
 from embed.client import EmbedderProtocol, EmbeddingUnavailableError
 from engine.guards import check_vanished_deletion
@@ -34,7 +35,7 @@ from sources import ScannedFile, scan_tree, sync_job
 from sources.rclone import SyncResult
 from state import DocumentRow, RunRow, StateStore, now_iso
 from state.models import RunTrigger
-from store import QdrantWriter, point_id
+from store import QdrantWriter, point_id, point_vector
 
 log = logging.getLogger("engine")
 
@@ -196,13 +197,13 @@ class JobRunner:
         if not dry_run:
             if mode == "full" and scope == "collection":
                 # The supported way to change a collection's model/dimension.
-                writer.recreate_collection(collection, vector_dim)
+                writer.recreate_collection(collection, vector_dim, hybrid=job.target.hybrid)
                 self._state.delete_documents_for_collection(collection)
                 writer.upsert_meta(collection, model, vector_dim)
             elif mode == "full":
                 # Forget job state so every document re-extracts and re-embeds.
                 self._state.delete_documents_for_job(job.id)
-            writer.ensure_collection(collection, vector_dim, model)
+            writer.ensure_collection(collection, vector_dim, model, hybrid=job.target.hybrid)
 
         # Phase 3: scan.
         scan_root = (
@@ -445,6 +446,7 @@ class JobRunner:
                     content_sha=content_sha,
                     media_type=processed.media_type,
                     rights_sha=written_rights,
+                    extraction=processed.extraction,
                 )
             return {source}
 
@@ -469,6 +471,7 @@ class JobRunner:
                     content_sha=content_sha,
                     media_type=processed.media_type,
                     rights_sha=written_rights,
+                    extraction=processed.extraction,
                 )
             return {source}
 
@@ -557,6 +560,7 @@ class JobRunner:
                 media_type=processed.media_type,
                 last_error=f"{len(chunks)} chunks but {len(vectors)} vectors",
                 rights_sha=previous.rights_sha if previous is not None else None,
+                extraction=processed.extraction,
             )
             return False
 
@@ -570,6 +574,9 @@ class JobRunner:
         # rights of its container.
         access = job.target.access_payload(file.rel_path)
         file_name = rel_path.rsplit("/", 1)[-1]
+        # Over the chunks that are really written, so a chunk split further on
+        # the way still gets its own pages.
+        pages = page_ranges(processed.text, processed.page_starts or [], chunks)
         points = []
         for index, (chunk, vector) in enumerate(zip(chunks, vectors, strict=True)):
             payload: dict[str, object] = {
@@ -592,10 +599,17 @@ class JobRunner:
                 "ingested_at": ingested_at,
                 "embedding_model": model,
             }
+            page = pages[index]
+            if page is not None:
+                payload["page_start"], payload["page_end"] = page
             payload.update(access)
             payload.update(job.target.extra_payload)
             points.append(
-                PointStruct(id=point_id(job.id, source, index), vector=vector, payload=payload)
+                PointStruct(
+                    id=point_id(job.id, source, index),
+                    vector=point_vector(vector, chunk, hybrid=job.target.hybrid),
+                    payload=payload,
+                )
             )
 
         writer.upsert_points(job.target.collection, points)
@@ -616,6 +630,7 @@ class JobRunner:
             chunk_count=len(points),
             rel_path=rel_path,
             rights_sha=access_sha(access),
+            extraction=processed.extraction,
         )
         return True
 
@@ -685,6 +700,7 @@ class JobRunner:
                 text=embedded.text,
                 media_type=embedded.media_type,
                 title=embedded.name,
+                extraction=processed.extraction,
             )
             if self._index_document(
                 writer,
@@ -771,6 +787,7 @@ class JobRunner:
         last_error: str | None = None,
         rel_path: str | None = None,
         rights_sha: str | None = None,
+        extraction: str | None = None,
     ) -> None:
         self._state.upsert_document(
             DocumentRow(
@@ -790,5 +807,6 @@ class JobRunner:
                 last_run_id=run.run_id,
                 indexed_at=now_iso(),
                 rights_sha=rights_sha,
+                extraction=extraction,
             )
         )

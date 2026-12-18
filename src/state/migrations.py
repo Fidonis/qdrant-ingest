@@ -90,7 +90,22 @@ _V2: tuple[str, ...] = (
 # before this column existed had unless acl_tags were set (see engine.runner).
 _V3: tuple[str, ...] = ("ALTER TABLE documents ADD COLUMN rights_sha TEXT",)
 
-MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = ((1, _V1), (2, _V2), (3, _V3))
+# V5: which extractor produced a document's text (native, tika, docling), for the
+# document listing. NULL for every row written before the column existed and for rows
+# that never reached an extractor (too large, failed extraction).
+#
+# apply_migrations runs the steps above the stored version in ascending order and never
+# goes back for a lower number. A step added on another branch of the same release must
+# therefore take the next free number after this one, never a lower one, or a database
+# that already reached this version would skip it.
+_V5: tuple[str, ...] = ("ALTER TABLE documents ADD COLUMN extraction TEXT",)
+
+MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = (
+    (1, _V1),
+    (2, _V2),
+    (3, _V3),
+    (5, _V5),
+)
 
 LATEST_VERSION = MIGRATIONS[-1][0]
 

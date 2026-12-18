@@ -16,6 +16,7 @@ from connections.registry import ConnectionRegistry
 from embed import EmbeddingClient, EmbeddingLimiter, LimitedEmbedder
 from engine import JobRunner, LockingRunner
 from engine.service import JobEngine
+from engine.tuning import TuningService
 from extract import TikaClient
 from mcp_app import OIDCValidator, build_mcp_app
 from sources import sync_job
@@ -101,6 +102,13 @@ def build_engine(settings: Settings, metrics: Metrics) -> JobEngine:
             "tika": tika.ping,
         },
         metrics_hook=metrics.record_run,
+        tuning=TuningService(
+            settings,
+            tika,
+            embedder_for,
+            registry.writer,
+            registry.names,
+        ),
     )
 
 
@@ -111,6 +119,8 @@ def create_app(settings: Settings, engine: JobEngine, metrics: Metrics) -> FastA
             settings.oidc_issuer,
             settings.oidc_audience,
             jwks_cache_ttl=settings.oidc_jwks_cache_ttl,
+            jwks_url=settings.oidc_jwks_url,
+            discovery_url=settings.oidc_discovery_url,
         )
         # The app carries its own path: create_app registers it as an exact
         # route rather than mounting it, so the scope reaches it unchanged.

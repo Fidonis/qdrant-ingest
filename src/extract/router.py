@@ -75,6 +75,8 @@ _NATIVE_CLASSES: frozenset[FormatClass] = frozenset(
     {"markdown", "plaintext", "data", "spreadsheet_text"}
 )
 
+Extractor = Literal["native", "tika", "docling"]
+
 _MEDIA_TYPE_CLASSES: tuple[tuple[str, FormatClass], ...] = (
     ("application/pdf", "document"),
     ("wordprocessingml", "document"),
@@ -124,6 +126,20 @@ class ProcessedFile:
     title: str = ""
     format_class: FormatClass = "unknown"
     embedded: list[EmbeddedDocument] = field(default_factory=list)
+    # Which extractor produced `text`.
+    extraction: Extractor = "native"
+    # Offset in `text` at which each page starts, for paged formats (PDF); the
+    # runner turns it into page_start / page_end per chunk.
+    page_starts: list[int] | None = None
+
+
+# Formats whose extraction reports page boundaries. Only PDF: the text Tika
+# returns as XHTML was checked to be identical to its plain text for PDF alone.
+_PAGED_SUFFIXES = frozenset({".pdf"})
+
+
+def _is_paged(rel_path: str) -> bool:
+    return Path(rel_path).suffix.lower() in _PAGED_SUFFIXES
 
 
 def _chunk_for(
@@ -163,6 +179,7 @@ def process_file(
     """Extract and chunk one file. TikaError propagates to the caller, which
     records the document as failed_extract."""
     format_class = classify(rel_path)
+    extractor: Extractor = "native"
 
     if format_class == "archive":
         return ProcessedFile(status="unsupported", format_class=format_class)
@@ -170,6 +187,7 @@ def process_file(
     media_type: str | None = None
     title: str | None = None
     pages: int | None = None
+    page_starts: list[int] | None = None
     embedded: list[EmbeddedDocument] = []
 
     if format_class == "unknown":
@@ -179,7 +197,10 @@ def process_file(
         sniffed = class_for_media_type(result.media_type)
         if sniffed in {"unknown", "archive"}:
             return ProcessedFile(
-                status="unsupported", media_type=result.media_type, format_class="unknown"
+                status="unsupported",
+                media_type=result.media_type,
+                format_class="unknown",
+                extraction="tika",
             )
         format_class = sniffed
         text = result.text
@@ -187,18 +208,21 @@ def process_file(
         title = result.title
         pages = result.pages
         embedded = result.embedded
+        extractor = "tika"
     elif format_class in _NATIVE_CLASSES:
         text = (
             read_data_file(path) if format_class == "data" else read_text_file(path)
         )
         media_type = native_media_type(path.suffix)
     else:
-        result = tika.extract(path, rel_path.rsplit("/", 1)[-1])
+        result = tika.extract(path, rel_path.rsplit("/", 1)[-1], pages=_is_paged(rel_path))
         text = result.text
         media_type = result.media_type
         title = result.title
         pages = result.pages
+        page_starts = result.page_starts
         embedded = result.embedded
+        extractor = "tika"
 
     resolved_title = title or extract_markdown_title(text) or Path(rel_path).stem
 
@@ -208,6 +232,7 @@ def process_file(
             media_type=media_type,
             title=resolved_title,
             format_class=format_class,
+            extraction=extractor,
             embedded=embedded,
         )
 
@@ -225,6 +250,7 @@ def process_file(
             media_type=media_type,
             title=resolved_title,
             format_class=format_class,
+            extraction=extractor,
         )
 
     chunks = _chunk_for(format_class, text, resolved_title, chunking, settings)
@@ -235,6 +261,7 @@ def process_file(
             media_type=media_type,
             title=resolved_title,
             format_class=format_class,
+            extraction=extractor,
             embedded=embedded,
         )
 
@@ -245,5 +272,7 @@ def process_file(
         media_type=media_type,
         title=resolved_title,
         format_class=format_class,
+        extraction=extractor,
         embedded=embedded,
+        page_starts=page_starts,
     )
