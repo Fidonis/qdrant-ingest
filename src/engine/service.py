@@ -41,6 +41,7 @@ FEATURES: tuple[str, ...] = (
     "validate",
     "delete_runs",
     "graph_sources",
+    "imap_source",
 )
 
 DOCUMENT_ORDERS = ("path", "recent")

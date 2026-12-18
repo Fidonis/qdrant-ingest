@@ -181,8 +181,8 @@ then still carry them; one `full` run drops them.
 
 ## Source types
 
-`local` is scanned in place. `sharepoint` and `onedrive` are read through
-Microsoft Graph (see below). Every other type is an rclone
+`local` is scanned in place. `sharepoint`, `onedrive` and `imap` are read
+through the system's own API (see below). Every other type is an rclone
 backend, which makes a new source a configuration question rather than a code
 change.
 
@@ -199,6 +199,7 @@ change.
 | `http` | `url` | — |
 | `sharepoint` | `tenant_id`, `client_id`, `certificate`, `site` or `drive_id` | `certificate` |
 | `onedrive` | `tenant_id`, `client_id`, `certificate`, `user` | `certificate` |
+| `imap` | `host`, `user`, `pass` | `pass` |
 
 Every source takes a `label` (the authority in the `source` URI). rclone
 sources also take optional `rclone_flags`.
@@ -284,6 +285,48 @@ next run; Microsoft documents that this needs the application permission
 `Sites.FullControl.All`, which is why it is off by default. Changed rights are rewritten in place, without re-embedding. A job
 with a rights provider needs `mode: upsert` or `full` and sets neither
 `acl_users`, `acl_groups` nor `acl_rules`; `acl_tags` are written as usual.
+
+### IMAP mailboxes
+
+```yaml
+- id: archive-mail
+  source:
+    type: imap
+    label: archive-mail
+    host: imap.example.org
+    security: tls             # or starttls; there is no unencrypted mode
+    user: archive@example.org
+    pass: ${env:QI_SECRET_ARCHIVE_MAIL}
+    folders: [INBOX, Projects/2026]
+    since: 2025-01-01         # optional: received on or after this day
+  expand_embedded: true       # attachments become their own documents
+  target:
+    collection: mail
+    connection: primary
+    acl_groups: [/office]
+  mode: upsert
+```
+
+| Field | Default | Meaning |
+|---|---|---|
+| `host`, `user`, `pass` | — | the mailbox; `pass` is a secret reference |
+| `security` | `tls` | `tls` (port 993) or `starttls` (port 143); certificates are verified |
+| `port` | by `security` | another port |
+| `folders` | `[INBOX]` | the folders to index, as the server names them |
+| `since` | — | only mails received on or after this day |
+| `timeout_seconds` | `60` | per connection |
+
+Folders are opened read-only and mails fetched without marking them as read.
+Each mail is cached as `<folder>/<uidvalidity>-<uid>.eml` and extracted like any
+`.eml` file. A run fetches only the mails it has not seen yet; mails deleted on
+the server are deleted from the index. When the server changes a folder's
+UIDVALIDITY, the folder is read again in full.
+
+Every mail carries `document_date` (the `Date:` header, else the date the
+server received it; RFC 3339 in UTC), `document_author` (the `From:` header)
+and `mail_folder`, its attachments too. The sender is personal data; restrict
+the collection accordingly. `filters` other than `max_file_bytes` and
+`acl_rules` are not available for this source.
 
 ## Filters
 

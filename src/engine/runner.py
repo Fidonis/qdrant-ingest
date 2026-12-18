@@ -191,8 +191,8 @@ class JobRunner:
             progress.phase("scanning")
 
         if is_native(job.source):
-            # What the cache cannot carry: current name and path and the rights
-            # a source derives. Read even when the sync was skipped.
+            # What the cache cannot carry: current name and path, mail headers and
+            # the rights a source derives. Read even when the sync was skipped.
             items = load_items(job, settings)
             self._run_items[run.run_id] = items
             for message in items.warnings:

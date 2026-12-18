@@ -1,14 +1,14 @@
 """Sources the ingester reads through the system's own API instead of rclone.
 
-Microsoft Graph (SharePoint, OneDrive) has no usable rclone backend for what
-a search index needs: stable document ids across rename and move, permissions.
+Microsoft Graph (SharePoint, OneDrive) and IMAP have no usable rclone backend
+for what a search index needs: stable document ids, permissions, mail headers.
 They are read here and *materialised* into the same cache landing zone an
 rclone sync writes, so the scan, the four-stage change detection, the
 extraction (``expand_embedded`` included) and the deletion of vanished
 documents stay exactly the same for them.
 
-What the cache cannot carry — the name a document has right now, its
-rights — goes into a manifest in the state volume. The runner
+What the cache cannot carry — the name a document has right now, its rights,
+the sender of a mail — goes into a manifest in the state volume. The runner
 reads it after the sync step (:func:`load_items`) and writes those fields into
 the payload. They take the path of the access fields: a change to them alone
 is applied in place, without extraction or embedding.
@@ -31,6 +31,7 @@ from typing import Any
 
 from catalog.schema import (
     NATIVE_SOURCE_TYPES,
+    ImapSource,
     JobConfig,
     OnedriveSource,
     SharepointSource,
@@ -40,7 +41,7 @@ from catalog.secrets import SecretResolutionError, resolve_secret
 from config import Settings
 from sources.rclone import SyncResult
 
-NativeSource = SharepointSource | OnedriveSource
+NativeSource = SharepointSource | OnedriveSource | ImapSource
 
 _SAFE = re.compile(r"[A-Za-z0-9._-]")
 _EXTENSION = re.compile(r"^\.[a-z0-9]{1,10}$")
@@ -215,6 +216,10 @@ def load_items(job: JobConfig, settings: Settings) -> NativeItems:
         from sources.graph import graph_items
 
         return graph_items(source, manifest)
+    if isinstance(source, ImapSource):
+        from sources.imap import imap_items
+
+        return imap_items(manifest)
     return NativeItems()
 
 
@@ -236,6 +241,10 @@ def sync_native(
             from sources.graph import sync_graph
 
             warnings = sync_graph(job, source, settings, environ, **kwargs)
+        elif isinstance(source, ImapSource):
+            from sources.imap import sync_imap
+
+            warnings = sync_imap(job, source, settings, environ, **kwargs)
         else:
             raise SourceError(f"{source.type} is not a native source")
     except SourceError as exc:

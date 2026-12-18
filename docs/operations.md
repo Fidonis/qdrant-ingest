@@ -137,15 +137,16 @@ a release forces a clean re-embedding on the next run.
 | **A stored secret cannot be decrypted** | the jobs that reference it are not valid (`the stored secret 'X' cannot be decrypted`), `/health` is `degraded` and names `secrets.yaml`. Usually `QI_CONNECTIONS_SECRET` changed; store the secret again |
 | **`jobs.yaml` edited badly** | the previous registry keeps serving; errors under `GET /v1/config` and `/health.config_error` |
 | **Job renamed** | its old points become orphans, are detected at reload, listed under `GET /v1/orphans`, and cleaned with `DELETE /v1/orphans/{job_id}?confirm=true` |
-| **Microsoft Graph refuses or is unreachable** | the sync fails like an rclone sync: `status=failed`, the reason in `sync_stderr_tail` (never a credential), **nothing is deleted** |
+| **Microsoft Graph or IMAP refuses or is unreachable** | the sync fails like an rclone sync: `status=failed`, the reason in `sync_stderr_tail` (never a credential), **nothing is deleted** |
 | **Delta link expired (HTTP 410)** | the drive is listed in full; unchanged files are not downloaded again |
+| **UIDVALIDITY changed** | the folder is read again in full; the old mails' points are deleted as vanished, subject to `max_delete_ratio` |
 | **Qdrant unreachable at startup** | the API stays up in `degraded` state so operators can read configuration and history; jobs fail with a clear message rather than crash-looping |
 
-## Microsoft 365 sources
+## Microsoft 365 and IMAP sources
 
-The `sharepoint` and `onedrive` sources (see
+The `sharepoint`, `onedrive` and `imap` sources (see
 [jobs-yaml.md](jobs-yaml.md#sharepoint-and-onedrive)) keep their position —
-the delta link and the drive item tree — in
+the delta link, the drive item tree, the UIDs per folder — in
 `<state_dir>/<type>-<job id>.json`, next to the state database. Deleting that
 file makes the next run read the source in full; nothing is embedded again
 for files whose content did not change. If the cache directory is lost, the
@@ -171,6 +172,14 @@ next run notices and reads everything again as well.
    it as `certificate`.
 
 No write permission is needed or used.
+
+### IMAP mailbox
+
+Use a dedicated account, or a mailbox the account may read, with IMAP enabled
+and TLS on port 993 (or STARTTLS on 143). The account only needs to read the
+configured folders; the ingester never changes flags, moves or deletes.
+Servers that allow IMAP only with OAuth (for example Exchange Online) are not
+supported by this source yet.
 
 ## Renamed jobs and orphans
 
@@ -242,7 +251,7 @@ container is never restart-looped by its own healthcheck. Read the body:
   "deps": {"qdrant": true, "embeddings": true, "tika": false},
   "deps_checked_at": "2026-08-14T10:58:23.112000+00:00",
   "features": ["run_progress", "documents", "validate", "delete_runs", "graph_sources",
-               "secret_store"]
+               "imap_source", "secret_store"]
 }
 ```
 

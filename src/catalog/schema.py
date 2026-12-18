@@ -7,6 +7,7 @@ silently ignored setting.
 
 import re
 import unicodedata
+from datetime import date
 from typing import Annotated, ClassVar, Literal
 
 from pydantic import (
@@ -258,7 +259,40 @@ class OnedriveSource(_GraphSourceBase):
     user: str = Field(min_length=1)
 
 
-NATIVE_SOURCE_TYPES = (SharepointSource, OnedriveSource)
+class ImapSource(_NativeSourceBase):
+    secret_fields: ClassVar[frozenset[str]] = frozenset({"password"})
+    item_fields: ClassVar[tuple[str, ...]] = ("document_date", "document_author", "mail_folder")
+
+    type: Literal["imap"]
+    host: str = Field(min_length=1)
+    # tls: TLS from the first byte (port 993); starttls: upgrade on port 143.
+    # There is no unencrypted mode.
+    security: Literal["tls", "starttls"] = "tls"
+    port: int | None = Field(default=None, ge=1, le=65535)
+    user: str = Field(min_length=1)
+    password: SecretRef = Field(alias="pass")
+    folders: list[str] = Field(default_factory=lambda: ["INBOX"], min_length=1)
+    # Only mails received on or after this day.
+    since: date | None = None
+    timeout_seconds: float = Field(default=60.0, gt=0)
+
+    @field_validator("folders")
+    @classmethod
+    def _unique_folders(cls, value: list[str]) -> list[str]:
+        if any(not folder.strip() for folder in value):
+            raise ValueError("folders must not contain an empty name")
+        if len(set(value)) != len(value):
+            raise ValueError("folders names a folder twice")
+        return value
+
+    @property
+    def effective_port(self) -> int:
+        if self.port is not None:
+            return self.port
+        return 993 if self.security == "tls" else 143
+
+
+NATIVE_SOURCE_TYPES = (SharepointSource, OnedriveSource, ImapSource)
 
 
 SourceConfig = Annotated[
@@ -272,7 +306,8 @@ SourceConfig = Annotated[
     | AzureBlobSource
     | HttpSource
     | SharepointSource
-    | OnedriveSource,
+    | OnedriveSource
+    | ImapSource,
     Field(discriminator="type"),
 ]
 
@@ -462,6 +497,8 @@ class JobConfig(_StrictModel):
                 f"extra_payload may not override fields the {source.type} source writes: "
                 + ", ".join(sorted(clashes))
             )
+        if isinstance(source, ImapSource) and (self.filters.include or self.filters.exclude):
+            raise ValueError("an imap source selects mails with folders and since, not filters")
         if getattr(source, "rights", None) is not None:
             if self.target.acl_users or self.target.acl_groups:
                 raise ValueError(

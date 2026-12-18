@@ -262,7 +262,7 @@ def sync_job(
         return SyncResult(ok=True, returncode=0, stderr_tail="", duration_seconds=0.0, skipped=True)
 
     env: Mapping[str, str] = os.environ if environ is None else environ
-    # Sources read through their own API (Microsoft Graph) need no rclone.
+    # Sources read through their own API (Microsoft Graph, IMAP) need no rclone.
     from sources.native import is_native, sync_native  # local: native imports SyncResult
 
     if is_native(job.source):
