@@ -9,11 +9,27 @@ services:
 
   docling:
     image: ghcr.io/docling-project/docling-serve-cpu:v1.40.0@sha256:b41479e52136ae0d0d9aeb1fa68fcb49f022393b3b6472a080c3d7359c7052b6
+    # The hardening recommended in docs/operations.md, so the check runs
+    # against the configuration a deployment should use.
     environment:
       DOCLING_SERVE_API_KEY: functional-test-key
       DOCLING_SERVE_ENABLE_UI: "false"
-      DOCLING_SERVE_MAX_SYNC_WAIT: "600"
+      DOCLING_SERVE_ENABLE_CALLBACKS: "false"
+      DOCLING_SERVE_ENABLE_REMOTE_SERVICES: "false"
+      DOCLING_SERVE_ALLOW_EXTERNAL_PLUGINS: "false"
+      DOCLING_SERVE_SINGLE_USE_RESULTS: "true"
+      DOCLING_SERVE_RESULT_REMOVAL_DELAY: "30"
+      DOCLING_SERVE_MAX_DOCUMENT_TIMEOUT: "900"
+      DOCLING_SERVE_MAX_FILE_SIZE: "104857600"
+      DOCLING_SERVE_MAX_NUM_PAGES: "1000"
+      DOCLING_SERVE_ENG_LOC_NUM_WORKERS: "1"
+      DOCLING_SERVE_SCRATCH_PATH: /scratch
       UVICORN_WORKERS: "1"
+    tmpfs:
+      - /scratch:size=2g
+      - /tmp:size=2g
+    mem_limit: 6g
+    pids_limit: 512
     networks: [extract]
 
   tika:
@@ -25,7 +41,7 @@ services:
   checker:
     image: python:3.12-slim
     working_dir: /repo
-    command: ["sh", "-c", "pip install -q --root-user-action=ignore httpx pydantic pydantic-settings pyyaml apscheduler pillow && python tests/functional/docling_check.py"]
+    command: ["sh", "-c", "apt-get update -qq >/dev/null && apt-get install -y -qq fonts-dejavu-core >/dev/null && pip install -q --root-user-action=ignore httpx pydantic pydantic-settings pyyaml apscheduler pillow && python tests/functional/docling_check.py"]
     environment:
       PYTHONPATH: /repo/src
       DOCLING_URL: http://docling:5001

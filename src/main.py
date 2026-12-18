@@ -146,6 +146,11 @@ def main() -> None:
         level=settings.log_level.upper(),
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
+    if logging.getLogger().level > logging.DEBUG:
+        # httpx logs every request URL at INFO. Those URLs carry docling task
+        # ids, which are the only thing guarding a converted document on the
+        # server; keep them out of the log unless DEBUG is asked for.
+        logging.getLogger("httpx").setLevel(logging.WARNING)
     metrics = Metrics()
     engine = build_engine(settings, metrics)
     app = create_app(settings, engine, metrics)

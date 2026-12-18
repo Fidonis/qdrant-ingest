@@ -106,6 +106,41 @@ Pictures are replaced by a placeholder and never sent to a model. Mail stays
 with Tika, which also returns the attachments; markdown, text and data files
 are read directly as before. Tested against docling-serve 1.40.0.
 
+OCR uses the engine docling-serve picks by default (RapidOCR in the CPU image,
+which handles one language and takes the first of `QI_DOCLING_OCR_LANGUAGES`).
+It reads German umlauts and ß correctly. The image ships no German model for
+Tesseract.
+
+After every run that used docling, the ingester asks docling-serve to drop
+results older than `QI_DOCLING_TIMEOUT` + 60 s: the result of a task it gave
+up on would otherwise stay in the server's memory. Below `DEBUG`, request URLs
+are kept out of the log, because a task id is all it takes to fetch a result.
+
+**Running docling-serve.** docling-serve authorises with one static key and
+does not tie a result to the caller who submitted it, so it belongs on a
+network only the ingester can reach, with no published port and no route out.
+Its defaults are made for a shared, interactive service; for this use, set:
+
+| Variable | Value | Why |
+|---|---|---|
+| `DOCLING_SERVE_API_KEY` | generated per installation | the key the ingester sends |
+| `DOCLING_SERVE_ENABLE_UI` | `false` | no browser UI |
+| `DOCLING_SERVE_ENABLE_CALLBACKS` | `false` | defaults to `true`; would let a caller make the server send requests to any address |
+| `DOCLING_SERVE_ENABLE_REMOTE_SERVICES` | `false` | no calls to external model APIs |
+| `DOCLING_SERVE_ALLOW_EXTERNAL_PLUGINS` | `false` | no plugins beyond the image |
+| `DOCLING_SERVE_SINGLE_USE_RESULTS` | `true` | a result is removed once fetched |
+| `DOCLING_SERVE_RESULT_REMOVAL_DELAY` | `30` | seconds until a fetched result is removed (default 300) |
+| `DOCLING_SERVE_MAX_DOCUMENT_TIMEOUT` | `900` | matches `QI_DOCLING_TIMEOUT` (default seven days) |
+| `DOCLING_SERVE_MAX_FILE_SIZE`, `DOCLING_SERVE_MAX_NUM_PAGES` | e.g. `104857600`, `1000` | unlimited by default |
+| `DOCLING_SERVE_ENG_LOC_NUM_WORKERS`, `UVICORN_WORKERS` | `1` | bounded CPU; asynchronous tasks need a single uvicorn worker |
+| `DOCLING_SERVE_SCRATCH_PATH` | a tmpfs mount | uploads never touch a disk or a backup |
+
+Give the container memory, CPU and process limits, so a large PDF cannot
+starve the embedding model on the same host. The CPU image is about 8 GB and
+holds all models it uses (`artifacts_path is set … No model weights will be
+downloaded at runtime` in its log). `tests/functional/docling.compose.yml`
+runs it with exactly this configuration.
+
 ### Security
 
 | Variable | Default | Meaning |

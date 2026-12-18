@@ -143,3 +143,24 @@ def test_params_sha_of_a_plain_job_is_stable() -> None:
         job_params_sha(job, Settings())
         == "fe1b046d96fdf2360fe88da43ad8f508464caa925924c3785b341df2d4616b7f"
     )
+
+
+def test_a_docling_run_clears_stale_results(
+    docling_engine: tuple[EngineHarness, FakeDocling],
+) -> None:
+    engine, fake = docling_engine
+    (engine.docs_dir / "offer.pdf").write_bytes(b"%PDF-sample")
+    job = engine.local_job(mode="upsert", extraction={"engine": "docling"})
+
+    engine.runner.run_job(job, "manual_rest")
+
+    assert fake.cleared == [engine.settings.docling_timeout + 60.0]
+
+
+def test_a_tika_run_does_not_touch_docling(
+    docling_engine: tuple[EngineHarness, FakeDocling],
+) -> None:
+    engine, fake = docling_engine
+    engine.write_doc("notes.md", "# Notes\n\nText.")
+    engine.runner.run_job(engine.local_job(mode="upsert"), "manual_rest")
+    assert fake.calls == 0

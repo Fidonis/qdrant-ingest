@@ -22,6 +22,13 @@ from extract import DoclingClient, TikaClient, process_file  # noqa: E402
 
 DOCLING_URL = os.environ["DOCLING_URL"]
 GERMAN = "Die Rechnung für den Workshop beträgt 1.250 Euro zuzüglich Umsatzsteuer."
+SCAN_LINES = [
+    "Angebot Nr. 2026-117",
+    "Die Rechnung für den Workshop beträgt",
+    "1.250 Euro zuzüglich Umsatzsteuer.",
+    "Größe, Übergabe, Öffnungszeiten, Maßnahme.",
+]
+UMLAUT_WORDS = ("für", "beträgt", "zuzüglich", "Größe", "Übergabe", "Öffnungszeiten", "Maßnahme")
 
 
 def wait_ready(url: str, path: str, timeout: float = 600.0) -> None:
@@ -39,11 +46,13 @@ def wait_ready(url: str, path: str, timeout: float = 600.0) -> None:
 def scanned_png() -> bytes:
     from PIL import Image, ImageDraw, ImageFont
 
-    image = Image.new("RGB", (2000, 400), "white")
+    image = Image.new("RGB", (1400, 480), "white")
     draw = ImageDraw.Draw(image)
-    font = ImageFont.load_default(size=44)
-    draw.text((40, 60), "Angebot Nr. 2026-117", fill="black", font=font)
-    draw.text((40, 180), GERMAN, fill="black", font=font)
+    # A font with umlauts: Pillow's built-in default has none, and the scan
+    # would test the font instead of the OCR.
+    font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 44)
+    for index, line in enumerate(SCAN_LINES):
+        draw.text((40, 40 + index * 100), line, fill="black", font=font)
     buffer = io.BytesIO()
     image.save(buffer, format="PNG")
     return buffer.getvalue()
@@ -103,7 +112,9 @@ def main() -> None:
             if name in ("angebot.docx", "brief.pdf"):
                 check("1.250 Euro" in text, f"{name} keeps the German sentence")
             if name == "scan.png":
-                check("Rechnung" in text and "Workshop" in text, "OCR reads the German scan")
+                for word in UMLAUT_WORDS:
+                    check(word in text, f"OCR reads the umlaut word '{word}'")
+    check(docling.clear_stale_results(1.0), "docling-serve accepts the stale-result cleanup")
     print("\nAll docling checks passed.")
 
 

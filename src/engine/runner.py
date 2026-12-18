@@ -151,6 +151,11 @@ class JobRunner:
 
         if run.status == "running":
             run.status = "success"
+        if self._docling is not None and job.extraction.engine == "docling":
+            # Results of tasks this run gave up on would otherwise stay in
+            # docling-serve's memory; anything older than one document's
+            # timeout no longer belongs to a conversion in flight.
+            self._docling.clear_stale_results(self._settings.docling_timeout + 60.0)
         run.finished_at = now_iso()
         run.phase = None
         run.current = None

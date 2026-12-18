@@ -220,6 +220,23 @@ class DoclingClient:
         markdown = document.get("md_content")
         return markdown if isinstance(markdown, str) else ""
 
+    def clear_stale_results(self, older_than: float) -> bool:
+        """Ask docling-serve to drop results older than ``older_than`` seconds.
+
+        docling-serve removes a result shortly after it was fetched. A task the
+        client gave up on (timeout, aborted run) is never fetched, and its
+        converted text would stay in the server's memory until a restart. The
+        runner calls this after every run that used docling. Best effort: a
+        failure is reported as ``False`` and never raised.
+        """
+        try:
+            response = self._client.get(
+                "/v1/clear/results", params={"older_then": max(1.0, older_than)}
+            )
+        except httpx.HTTPError:
+            return False
+        return response.status_code < 400
+
     def convert(self, path: Path, filename: str | None = None) -> ExtractionResult:
         """Convert one file to markdown. Raises DoclingError."""
         name = filename or path.name

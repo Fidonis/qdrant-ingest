@@ -25,6 +25,7 @@ class FakeDocling:
         self.result_status = "success"
         self.api_key: str | None = None
         self._tasks: dict[str, str] = {}
+        self.cleared: list[float] = []
 
     def transport(self) -> httpx.MockTransport:
         return httpx.MockTransport(self._handle)
@@ -42,6 +43,9 @@ class FakeDocling:
             return httpx.Response(200, json={"status": "ok"})
         if path == "/v1/convert/file/async" and request.method == "POST":
             return self._submit(request)
+        if path == "/v1/clear/results":
+            self.cleared.append(float(request.url.params["older_then"]))
+            return httpx.Response(200, json={"status": "ok"})
         poll = re.fullmatch(r"/v1/status/poll/(.+)", path)
         if poll:
             return self._poll(poll.group(1))

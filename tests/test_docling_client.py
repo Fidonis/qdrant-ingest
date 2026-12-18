@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+import httpx
 import pytest
 
 from extract import DoclingClient, DoclingError
@@ -145,3 +146,17 @@ def test_ping() -> None:
 def test_ocr_language_tags() -> None:
     assert ocr_language_tags(" de, en ,,") == ["de", "en"]
     assert ocr_language_tags("") == []
+
+
+def test_clear_stale_results() -> None:
+    fake = FakeDocling()
+    assert _client(fake).clear_stale_results(960.0)
+    assert fake.cleared == [960.0]
+
+
+def test_clear_stale_results_never_raises() -> None:
+    def broken(_request: object) -> None:
+        raise httpx.ConnectError("down")
+
+    client = DoclingClient("http://docling.test", transport=httpx.MockTransport(broken))
+    assert client.clear_stale_results(60.0) is False
