@@ -195,6 +195,25 @@ never run and starts at the next start of the service. `last_run_id` of a
 document, and the `run_id` filter of `GET /v1/jobs/{id}/documents`, can name a
 run that no longer exists; that is cosmetic.
 
+## State database
+
+`ingest.db` below `QI_STATE_DIR` holds the documents a job tracks and the run
+history. Its schema migrates **forward only**: at startup every step above the
+stored version is applied in one transaction, and a database written by a newer
+release is refused instead of read. Going back to an older release therefore
+means restoring the state volume from before the upgrade (or starting with an
+empty one, see the failure scenarios above).
+
+| Version | Change |
+|---|---|
+| 1 | `documents`, `runs`, `run_events`, `schema_meta` |
+| 2 | progress columns of a run (`dry_run`, `files_done`, `phase`, `current`) |
+| 3 | `documents.rights_sha`, the access fields last written |
+| 5 | `documents.extraction`, the extractor of a document (`native`, `tika`, `docling`); `NULL` for rows written before |
+
+Version 4 is not used. No step changes `params_sha`, so an upgrade never
+re-embeds a document by itself.
+
 ## Metrics
 
 `GET /metrics` (Prometheus text format):
@@ -250,7 +269,9 @@ degraded on that basis.
    and `current`; `dry_run` marks a dry run.
 4. `GET /v1/jobs/{id}/documents` — what happened to each file the job tracks:
    `indexed`, `skipped_no_text`, `skipped_too_large`, `skipped_unsupported`,
-   `failed_extract` or `failed_embed`, with the last error. `status=` filters,
+   `failed_extract` or `failed_embed`, with the last error, and `extraction`, the
+   extractor that read it (`native`, `tika`, `docling`; `null` for documents
+   last indexed by a release before 1.3). `status=` filters,
    `q=` searches the path, `run_id=` lists what one run touched (a file the run
    found unchanged is not touched and is not listed).
 5. `POST /v1/config/validate` with `{"raw": "<catalog text>"}` — whether a

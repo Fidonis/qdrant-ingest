@@ -75,7 +75,7 @@ def test_a_v1_database_gains_the_progress_columns_and_keeps_its_runs(tmp_path: P
         store.close()
     conn = sqlite3.connect(db_path)
     try:
-        assert current_version(conn) == LATEST_VERSION == 3
+        assert current_version(conn) == LATEST_VERSION == 5
     finally:
         conn.close()
 
@@ -105,5 +105,32 @@ def test_a_v2_database_gains_the_rights_hash_and_keeps_its_documents(tmp_path: P
         store.upsert_document(row)
         again = store.get_document("job-a", "local://a/x.md")
         assert again is not None and again.rights_sha == "abc"
+    finally:
+        store.close()
+
+
+def test_a_v3_database_gains_the_extraction_column_as_null(tmp_path: Path) -> None:
+    """Rows written before the extractor was recorded answer None, not a guess."""
+    from state.migrations import _V1, _V2, _V3
+
+    db_path = tmp_path / "ingest.db"
+    conn = sqlite3.connect(db_path, isolation_level=None)
+    for statement in (*_V1, *_V2, *_V3):
+        conn.execute(statement)
+    conn.execute("INSERT INTO schema_meta (key, value) VALUES ('schema_version', '3')")
+    conn.execute(
+        "INSERT INTO documents (job_id, collection, source, rel_path, size, mtime_ns, "
+        "content_sha, params_sha, status, last_run_id, indexed_at) VALUES "
+        "('job-a', 'col-a', 'local://a/x.pdf', 'x.pdf', 1, 1, 'c', 'p', 'indexed', 'r', "
+        "'2026-08-01T00:00:00+00:00')"
+    )
+    conn.close()
+
+    store = StateStore(db_path)
+    try:
+        row = store.get_document("job-a", "local://a/x.pdf")
+        assert row is not None
+        assert row.extraction is None
+        assert row.params_sha == "p"
     finally:
         store.close()

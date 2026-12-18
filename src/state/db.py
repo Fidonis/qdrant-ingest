@@ -47,7 +47,7 @@ def instant_iso(moment: datetime) -> str:
 _DOCUMENT_COLUMNS = (
     "job_id, collection, source, rel_path, size, mtime_ns, content_sha, text_sha, "
     "params_sha, media_type, chunk_count, status, last_error, last_run_id, indexed_at, "
-    "rights_sha"
+    "rights_sha, extraction"
 )
 
 _RUN_COLUMNS = (
@@ -76,6 +76,7 @@ def _document_from_row(row: sqlite3.Row) -> DocumentRow:
         last_run_id=row["last_run_id"],
         indexed_at=row["indexed_at"],
         rights_sha=row["rights_sha"],
+        extraction=row["extraction"],
     )
 
 
@@ -160,7 +161,7 @@ class StateStore:
         with self._write() as conn:
             conn.execute(
                 f"INSERT OR REPLACE INTO documents ({_DOCUMENT_COLUMNS}) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     doc.job_id,
                     doc.collection,
@@ -178,6 +179,7 @@ class StateStore:
                     doc.last_run_id,
                     doc.indexed_at,
                     doc.rights_sha,
+                    doc.extraction,
                 ),
             )
 

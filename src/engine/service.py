@@ -34,7 +34,13 @@ DepProbe = Callable[[], bool]
 # What this build can do beyond the original REST surface, announced in /health so a
 # client (the management panel) can adapt to an older ingester without comparing version
 # numbers. Each entry is added together with the feature it names.
-FEATURES: tuple[str, ...] = ("run_progress", "documents", "validate", "delete_runs")
+FEATURES: tuple[str, ...] = (
+    "run_progress",
+    "documents",
+    "validate",
+    "delete_runs",
+    "document_extraction",
+)
 
 DOCUMENT_ORDERS = ("path", "recent")
 
@@ -575,6 +581,8 @@ class JobEngine:
                     "size": row.size,
                     "media_type": row.media_type,
                     "last_run_id": row.last_run_id,
+                    # native, tika or docling; null for rows indexed before it was recorded.
+                    "extraction": row.extraction,
                 }
                 for row in rows
             ],

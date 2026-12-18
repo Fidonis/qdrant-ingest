@@ -445,6 +445,7 @@ class JobRunner:
                     content_sha=content_sha,
                     media_type=processed.media_type,
                     rights_sha=written_rights,
+                    extraction=processed.extraction,
                 )
             return {source}
 
@@ -469,6 +470,7 @@ class JobRunner:
                     content_sha=content_sha,
                     media_type=processed.media_type,
                     rights_sha=written_rights,
+                    extraction=processed.extraction,
                 )
             return {source}
 
@@ -557,6 +559,7 @@ class JobRunner:
                 media_type=processed.media_type,
                 last_error=f"{len(chunks)} chunks but {len(vectors)} vectors",
                 rights_sha=previous.rights_sha if previous is not None else None,
+                extraction=processed.extraction,
             )
             return False
 
@@ -616,6 +619,7 @@ class JobRunner:
             chunk_count=len(points),
             rel_path=rel_path,
             rights_sha=access_sha(access),
+            extraction=processed.extraction,
         )
         return True
 
@@ -685,6 +689,7 @@ class JobRunner:
                 text=embedded.text,
                 media_type=embedded.media_type,
                 title=embedded.name,
+                extraction=processed.extraction,
             )
             if self._index_document(
                 writer,
@@ -771,6 +776,7 @@ class JobRunner:
         last_error: str | None = None,
         rel_path: str | None = None,
         rights_sha: str | None = None,
+        extraction: str | None = None,
     ) -> None:
         self._state.upsert_document(
             DocumentRow(
@@ -790,5 +796,6 @@ class JobRunner:
                 last_run_id=run.run_id,
                 indexed_at=now_iso(),
                 rights_sha=rights_sha,
+                extraction=extraction,
             )
         )
