@@ -21,6 +21,8 @@ EXPECTED_TOOLS = {
     "get_ingest_run",
     "list_ingest_collections",
     "reload_ingest_config",
+    "describe_access",
+    "check_access",
 }
 
 

@@ -309,11 +309,19 @@ provider.
 
 The MCP endpoint is served at `QI_MCP_PATH` (default `/mcp`) and is secured
 with OIDC: a bearer token validated against the issuer's JWKS, carrying the
-configured audience and the operator realm role.
+configured audience and the operator role (realm or client role). A token a
+module obtained by token exchange for that audience is accepted on the same
+terms.
 
 `list_ingest_jobs` · `get_ingest_job` · `trigger_reindex` ·
 `get_ingest_status` · `list_ingest_runs` · `get_ingest_run` ·
-`list_ingest_collections` · `reload_ingest_config`
+`list_ingest_collections` · `reload_ingest_config` · `describe_access` ·
+`check_access`
+
+`describe_access` and `check_access` answer with the caller's own rights on
+jobs and collections, without side effects. Every tool's input is checked
+against a declared schema; effects, data classes and the catalog entry to
+declare are in [docs/catalog.md](docs/catalog.md).
 
 There is deliberately **no destructive tool**: no orphan cleanup, no
 collection deletion, no run cancellation, no deletion of run history. `trigger_reindex` may only pick a

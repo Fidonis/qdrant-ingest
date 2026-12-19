@@ -21,11 +21,9 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from config import APP_NAME
 from engine.service import JobEngine
 from mcp_app.oidc import InvalidTokenError, OIDCClaims, OIDCValidator
-from mcp_app.tools import register_tools
+from mcp_app.tools import DEFAULT_OPERATOR_ROLE, STATE_CLAIMS, register_tools
 
 logger = logging.getLogger("mcp.server")
-
-STATE_CLAIMS = "oidc_claims"
 
 
 class OIDCAuthMiddleware:
@@ -78,9 +76,9 @@ class OIDCAuthMiddleware:
         await self.app(scope, receive, send)
 
 
-def build_mcp_server(engine: JobEngine) -> FastMCP:
+def build_mcp_server(engine: JobEngine, operator_role: str = DEFAULT_OPERATOR_ROLE) -> FastMCP:
     mcp: FastMCP = FastMCP(APP_NAME)
-    register_tools(mcp, engine)
+    register_tools(mcp, engine, operator_role)
     return mcp
 
 
@@ -97,7 +95,7 @@ def build_mcp_app(
     route, so the request scope arrives unchanged rather than stripped of a
     mount prefix.
     """
-    mcp = build_mcp_server(engine)
+    mcp = build_mcp_server(engine, operator_role)
     app = mcp.http_app(path=path)
     guarded = OIDCAuthMiddleware(app, validator=validator, operator_role=operator_role)
     # The sub-app keeps its own lifespan; the caller passes it to the parent
