@@ -30,8 +30,8 @@ services:
       dockerfile: docker/Dockerfile
     image: qdrant-ingest:functional
     environment:
-      QI_QDRANT_URL: http://qdrant:6333
-      QI_QDRANT_API_KEY: functional-test-key
+      # Encrypts the Qdrant api-key in config-live/catalog/connections.yaml.
+      QI_CONNECTIONS_SECRET: functional-test-secret
       QI_EMBEDDING_API_URL: http://embeddings:8090/v1
       QI_EMBEDDING_API_KEY: stub
       QI_EMBEDDING_MODEL: stub-embed
