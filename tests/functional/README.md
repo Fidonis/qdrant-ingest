@@ -27,7 +27,10 @@ The driver generates the test documents (Markdown, PDF, DOCX, XLSX) into
 7. Append semantics: only new documents embed; changed documents are counted
    as `skipped_changed` and keep their old text.
 
-`work/` and `config-live/` are runtime state and gitignored. The stack is
+The driver writes `config-live/catalog/connections.yaml` with the stack's
+Qdrant as connection `primary` (api-key encrypted with the
+`QI_CONNECTIONS_SECRET` of the ingest service); the jobs in `jobs.yaml`
+write to it. `work/` and `config-live/` are runtime state and gitignored. The stack is
 torn down with volumes at the end of a successful run; after a failure it is
 left up for inspection (`docker compose down -v` in this directory cleans
 up).

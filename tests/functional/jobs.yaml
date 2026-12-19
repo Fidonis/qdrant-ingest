@@ -22,6 +22,7 @@ jobs:
       path: /data/local/full
     target:
       collection: fx-full
+      connection: primary
       acl_tags: ["team:qa"]
       extra_payload:
         origin: "functional"
@@ -35,6 +36,7 @@ jobs:
       path: /data/local/append
     target:
       collection: fx-append
+      connection: primary
     mode: append
     schedule: {}
 
@@ -45,5 +47,6 @@ jobs:
       path: /data/local/upsert
     target:
       collection: fx-upsert
+      connection: primary
     mode: upsert
     schedule: {}
