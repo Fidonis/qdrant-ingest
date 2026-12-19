@@ -12,6 +12,31 @@ based on merged pull requests; this file mirrors the published releases.
 
 <!-- Updated automatically by release-drafter as PRs are merged to `main`. -->
 
+## [1.4.0] - 2026-12-20
+
+A feature release. The configuration, the job catalog and the state database
+of 1.3 are used as they are; jobs of the existing source types keep their
+`params_sha`.
+
+### Added
+- SharePoint document libraries and OneDrive folders as sources
+  (`type: sharepoint`, `type: onedrive`), read through Microsoft Graph with a
+  certificate-signed app registration and GET requests only. Files are cached
+  by item id, so a rename or move is rewritten in place (`item_name`,
+  `item_path`, `web_url`) without downloading or embedding again; changes come
+  from the drive's delta query (#86).
+- `rights: {provider: graph, group_map}` maps item permissions, inherited ones
+  included, to `acl_users` and `acl_groups`, fail-closed; anonymous and
+  organisation-wide links grant nothing (#86).
+- IMAP mailbox folders as a source (`type: imap`, TLS or STARTTLS only),
+  incremental by UID and UIDVALIDITY, without changing flags. `document_date`
+  and `mail_folder` are written by default; the sender only with
+  `document_metadata: [author]`, switched in place without embedding
+  again (#87).
+- Both source types take credentials from papaia Connect
+  (`${connect:<account>}`) like the rclone sources, and the chunk preview
+  and the sandbox read their cached files under the real names.
+
 ## [1.3.0] - 2026-12-20
 
 A feature release. The state database moves to schema version 6 (migrations
@@ -373,7 +398,8 @@ First release.
 - Signed multi-arch images published to GHCR on release, and MCP registry
   publication under `de.fidonis/qdrant-ingest`
 
-[Unreleased]: https://github.com/Fidonis/qdrant-ingest/compare/v1.3.0...main
+[Unreleased]: https://github.com/Fidonis/qdrant-ingest/compare/v1.4.0...main
+[1.4.0]: https://github.com/Fidonis/qdrant-ingest/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/Fidonis/qdrant-ingest/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/Fidonis/qdrant-ingest/compare/v1.1.3...v1.2.0
 [1.1.2]: https://github.com/Fidonis/qdrant-ingest/compare/v1.1.1...v1.1.2
