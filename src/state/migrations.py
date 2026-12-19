@@ -90,6 +90,19 @@ _V2: tuple[str, ...] = (
 # before this column existed had unless acl_tags were set (see engine.runner).
 _V3: tuple[str, ...] = ("ALTER TABLE documents ADD COLUMN rights_sha TEXT",)
 
+# V4: the rights a rights provider derived for a job at its last run, as JSON, so a
+# client can show which folder is readable by whom without running anything.
+_V4: tuple[str, ...] = (
+    """
+    CREATE TABLE job_rights (
+      job_id      TEXT PRIMARY KEY,
+      run_id      TEXT NOT NULL,
+      derived_at  TEXT NOT NULL,
+      rights      TEXT NOT NULL
+    )
+    """,
+)
+
 # V5: which extractor produced a document's text (native, tika, docling), for the
 # document listing. NULL for every row written before the column existed and for rows
 # that never reached an extractor (too large, failed extraction).
@@ -104,6 +117,7 @@ MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = (
     (1, _V1),
     (2, _V2),
     (3, _V3),
+    (4, _V4),
     (5, _V5),
 )
 

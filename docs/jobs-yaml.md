@@ -77,6 +77,52 @@ out of casual sight (a copy of the file, a diff, a screenshot, a log). It does
 not keep it from someone who can read both files, which is the same level as
 the api-keys in `connections.yaml`.
 
+### From a connection registry
+
+A secret field may instead name an account of a connection registry, the
+central place where the credentials of target systems are stored, rotated and
+audited:
+
+```yaml
+source:
+  type: webdav
+  label: nextcloud-hr
+  url: https://cloud.example.com/remote.php/dav/files/svc-ingest/HR
+  vendor: nextcloud
+  pass: ${connect:svc-rag-ingest}
+```
+
+- The account is fetched at every run with the ingester's own service
+  identity, for the sync (and once more when the source derives its rights
+  from Nextcloud), and kept in memory only. The run id
+  travels with the request, so the registry's audit entry of the read leads
+  back to the run.
+- The value never reaches `jobs.yaml`, `rclone.conf`, the state database, a
+  run event or a log line: rclone gets it through the environment of its own
+  process (`RCLONE_CONFIG_<LABEL>_<OPTION>`), not through its config file.
+- Each field takes the account's value of the same meaning: `pass` takes
+  `password`, `key_file` takes `private_key`, the S3, Azure and Drive fields
+  take the value of their own name. When the source sets no `user`, the
+  account's username is used.
+- A refused, unknown or unreachable account fails the run before anything is
+  synced, with the account and the registry's reason in the run's error
+  (`connection registry: registry refused account 'svc-rag-ingest': ...`).
+- A credential is bound to the host the registry names for it: a source
+  that connects elsewhere is refused (`registry account 'x' belongs to host
+  ...`), so an edited catalog cannot send it to another server.
+- An S3 access key id is the account's username; `secret_access_key` is its
+  value of that name.
+- The registry is papaia Connect. The ingester reads the company accounts
+  its own service account owns (`POST /api/v1/use/own`) with a token of that
+  service account, and opens the hand-over, sealed to a key made for the one
+  call (HPKE with ML-KEM-1024 and P-384), in memory. The settings are
+  `QI_CONNECT_*`, see [operations.md](operations.md#connection-registry).
+  Without `QI_CONNECT_URL` there is no registry: the environment and the
+  store above serve every credential, and a job that references the registry
+  is a load error. `/health` lists `connect_registry` under `features` when
+  the registry is configured, and `GET /v1/sources` shows `origin: connect`
+  for such a credential.
+
 ## Top-level structure
 
 ```yaml
@@ -88,6 +134,9 @@ defaults:           # merged under every job; job keys win
   filters:   {...}
   schedule:  {...}
   safety:    {...}
+
+sources:            # optional, see Named sources
+  - name: ...
 
 jobs:
   - id: ...
@@ -196,6 +245,85 @@ everything anyway. `append` runs never touch existing documents, so a rights
 change in an append job reaches only documents added afterwards; run the job
 once in `upsert` or `full` mode to apply it to the rest.
 
+### Rights from Nextcloud
+
+Instead of writing `acl_rules` by hand, a `webdav` source with
+`vendor: nextcloud` can derive them from Nextcloud at every run:
+
+```yaml
+source:
+  type: webdav
+  label: team
+  url: https://cloud.example.com/remote.php/dav/files/svc-ingest
+  path: Team
+  vendor: nextcloud
+  user: svc-ingest
+  pass: ${env:QI_SECRET_NEXTCLOUD_APP_PASSWORD}
+  rights:
+    provider: nextcloud
+    group_map:                 # Nextcloud group -> identity provider group
+      HR: /hr
+      Management: /management
+    timeout_seconds: 30        # per request, optional
+```
+
+At every run, after the sync and before any document is written, the
+ingester reads with the source's own credentials, read-only (`GET` and
+`PROPFIND` only):
+
+- the group folders and the groups each one grants reading to
+  (`/index.php/apps/groupfolders/folders`);
+- the advanced permissions of the group folders that use them (WebDAV
+  property `nc:acl-list`) for the folders above the root and every folder of
+  the synced tree;
+- the user and group shares on the root, the folders above it and every item
+  below it (`/ocs/v2.php/apps/files_sharing/api/v1/shares`).
+
+From that it writes `acl_users` and `acl_groups` per folder, exactly as
+`acl_rules` would, so a change in Nextcloud reaches the points at the next
+`upsert` run without re-embedding (see above). The rules:
+
+- **Inside a group folder** the groups that may read it. Outside group
+  folders the job-wide `acl_users`/`acl_groups` of the target apply; without
+  them such files are readable by nobody.
+- **Shares** add the user or group they name to the shared file or folder and
+  everything below it. Public links, e-mail, federated, team and talk shares
+  grant nothing in search and are reported as warnings.
+- **Group names** are translated with `group_map`. A file or folder whose
+  rights involve a Nextcloud group missing from the map is **readable by
+  nobody** and appears in the run's warnings until the group is mapped.
+  User ids are written as Nextcloud has them, which matches when Nextcloud
+  takes its user ids from the identity provider's user names.
+- **Advanced permissions** are evaluated per level, as Nextcloud does. A level
+  that denies reading to a group or person keeps only the groups it allows
+  explicitly, because a member of the denied group may also be a member of an
+  inherited one; that can be narrower than Nextcloud, never wider. Rules for
+  single persons or teams are not turned into grants.
+- **Failing closed.** A group folder whose advanced permissions the service
+  user may not manage (and therefore not read in full) is readable by nobody.
+  When Nextcloud cannot be reached or answers with an error, the run fails
+  before anything is written; it never falls back to other rights.
+
+Requirements and limits:
+
+- Shares made by other users are listed only where the service user may
+  share the folder itself (in a group folder: one of its groups has the
+  share permission, or the folder uses advanced permissions it manages);
+  otherwise Nextcloud lists only the shares the service user made. Missed
+  shares make the rights narrower than in Nextcloud, never wider.
+- The service user needs group folder administration rights (an
+  administrator, or delegated administration of the group folders app);
+  otherwise Nextcloud lists the folders without their groups and the run
+  fails with that message. For folders with advanced permissions it must be
+  allowed to manage them.
+- The `url` must have the form `.../remote.php/dav/files/<user>/...` (or the
+  older `.../remote.php/webdav/...` with `user` set).
+- `acl_rules` and a rights provider exclude each other, and the job's mode
+  must be `upsert` or `full`: `append` never updates indexed documents.
+- `GET /v1/jobs/{id}/rights` returns what the last run derived: the rights of
+  the root, every folder with its own rights (`prefix`, `users`, `groups`)
+  and the warnings. A dry run reads and reports, but does not store them.
+
 Releases up to 1.1 kept no record of the access fields they wrote. If
 `acl_tags` were removed from a job before the upgrade, documents indexed until
 then still carry them; one `full` run drops them.
@@ -243,7 +371,7 @@ makes a new source a configuration question rather than a code change.
 |---|---|---|
 | `local` | `path` (below `/data/local`) | — |
 | `s3` | `bucket` | `access_key_id`, `secret_access_key` |
-| `webdav` | `url` | `pass` |
+| `webdav` | `url` (`path` optional, a folder below it) | `pass` |
 | `sftp` | `host` | `pass`, `key_file` (PEM content, not a path) |
 | `smb` | `host`, `share` | `pass` |
 | `ftp` | `host` | `pass` |
@@ -253,6 +381,55 @@ makes a new source a configuration question rather than a code change.
 
 Every source takes a `label` (the authority in the `source` URI) and
 optional `rclone_flags`.
+
+## Named sources
+
+When several jobs read from one system (ten folders of one Nextcloud, say),
+the source can be declared once under `sources` and referenced by name:
+
+```yaml
+sources:
+  - name: company-cloud
+    type: webdav
+    url: https://cloud.example.com/remote.php/dav/files/svc-ingest
+    vendor: nextcloud
+    user: svc-ingest
+    pass: ${env:QI_SECRET_NEXTCLOUD_APP_PASSWORD}
+
+jobs:
+  - id: hr-policies
+    source:
+      ref: company-cloud
+      path: HR                # optional, below the source
+    # ...
+  - id: sales-offers
+    source:
+      ref: company-cloud
+      path: Sales/Offers
+      label: offers           # optional, defaults to the job id
+    # ...
+```
+
+- A named source takes every field of its type except `label`, plus a unique
+  `name` (same rule as a job id).
+- A job's `source` is either an inline definition, exactly as before, or a
+  reference with `ref`, an optional `path` and an optional `label`.
+- The loader replaces the reference with the definition it stands for before
+  the job is validated, so the job behaves exactly like one that carries the
+  same definition inline. Changing the named source, its URL or its
+  credential, changes every job that references it at the next load.
+- `path` is appended to the type's own folder field: `prefix` for `s3` and
+  `azureblob`, `path` for `webdav`, `sftp`, `smb`, `ftp` and `local`. `gdrive`
+  and `http` take no path. It may not contain `.` or `..` segments.
+- `label` stays per job and defaults to the job id. It names the directory a
+  sync lands in and appears in every `source` URI, so jobs never share it.
+- A named source that does not validate is reported under `sources.<name>`,
+  and every job that references it fails with it.
+- `GET /v1/jobs/{id}` shows such a job's `source` as the reference and the
+  definition it resolved to as `resolved_source` (secrets masked).
+  `GET /v1/sources` lists the named sources as written (references only,
+  never a value), where each credential comes from, and the jobs that use
+  them.
 
 ## Filters
 

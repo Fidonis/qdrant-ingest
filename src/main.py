@@ -9,6 +9,8 @@ from fastapi import FastAPI
 
 from api.metrics import Metrics
 from api.rest import create_app as create_rest_app
+from catalog.connect import CredentialRegistry
+from catalog.connect_http import ClientCredentialsToken, ConnectHttpRegistry
 from catalog.location import resolve_location
 from catalog.secret_store import SecretStore, default_environ
 from config import Settings
@@ -19,6 +21,7 @@ from engine.service import JobEngine
 from engine.tuning import TuningService
 from extract import DoclingClient, TikaClient
 from mcp_app import OIDCValidator, build_mcp_app
+from rights import derive_job_rights
 from sources import sync_job
 from state import StateStore
 
@@ -43,7 +46,51 @@ def resolve_catalog_setting(settings: Settings) -> Settings:
     return settings
 
 
-def build_engine(settings: Settings, metrics: Metrics) -> JobEngine:
+def build_credential_registry(settings: Settings) -> CredentialRegistry | None:
+    """The registry client the settings describe, or None without one."""
+    if not settings.connect_url:
+        return None
+    if not settings.connect_token_url or not settings.connect_client_secret:
+        log.error(
+            "QI_CONNECT_URL is set, but QI_CONNECT_TOKEN_URL or QI_CONNECT_CLIENT_SECRET "
+            "is not; jobs that reference the connection registry stay invalid"
+        )
+        return None
+    verify: bool | str = settings.connect_ca_file or True
+    cert = (
+        (settings.connect_client_cert, settings.connect_client_key)
+        if settings.connect_client_cert and settings.connect_client_key
+        else None
+    )
+    token = ClientCredentialsToken(
+        settings.connect_token_url,
+        settings.connect_client_id,
+        settings.connect_client_secret,
+        timeout=settings.connect_timeout,
+        verify=verify,
+    )
+    return ConnectHttpRegistry(
+        settings.connect_url,
+        token,
+        service=settings.connect_service,
+        service_account=settings.connect_client_id,
+        timeout=settings.connect_timeout,
+        verify=verify,
+        cert=cert,
+    )
+
+
+def build_engine(
+    settings: Settings,
+    metrics: Metrics,
+    credential_registry: CredentialRegistry | None = None,
+) -> JobEngine:
+    """Wire the engine.
+
+    ``credential_registry`` answers ``${connect:<account>}`` references (see
+    :func:`build_credential_registry`); without one such references are load
+    errors and the local store serves every credential.
+    """
     state = StateStore(Path(settings.state_dir) / "ingest.db")
     # The Qdrant instances jobs write to are declared in connections.yaml; the
     # registry resolves them and hands out one writer per connection.
@@ -100,7 +147,10 @@ def build_engine(settings: Settings, metrics: Metrics) -> JobEngine:
         registry.writer,
         tika,
         embedder_factory=embedder_for,
-        sync_fn=functools.partial(sync_job, environ=environ),
+        sync_fn=functools.partial(sync_job, environ=environ, registry=credential_registry),
+        rights_fn=functools.partial(
+            derive_job_rights, environ=environ, registry=credential_registry
+        ),
         docling=docling,
     )
     locking = LockingRunner(runner, state, settings.lock_timeout)
@@ -111,6 +161,7 @@ def build_engine(settings: Settings, metrics: Metrics) -> JobEngine:
         locking,
         environ=environ,
         secret_store=secret_store,
+        credential_registry=credential_registry,
         dep_probes={
             # ping() only hits GET /models, so any model string works here; the
             # per-job models are what the runs use.
@@ -166,7 +217,7 @@ def main() -> None:
         # server; keep them out of the log unless DEBUG is asked for.
         logging.getLogger("httpx").setLevel(logging.WARNING)
     metrics = Metrics()
-    engine = build_engine(settings, metrics)
+    engine = build_engine(settings, metrics, build_credential_registry(settings))
     app = create_app(settings, engine, metrics)
     engine.startup()
     try:
