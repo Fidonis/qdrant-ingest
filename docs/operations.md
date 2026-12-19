@@ -385,7 +385,11 @@ answers `202` and builds, in the background, a temporary collection
 `_tune_<id>` on the job's connection: the sample, extracted and chunked with
 the variant, embedded with the job's model and written with the job's access fields
 (`acl_tags`, `acl_users`, `acl_groups`, per folder as a run would write them),
-with the job's `hybrid` setting. Its `_collection_meta` record carries the
+with the job's `hybrid` setting. A job whose source derives its rights per
+folder (`rights.provider`) is the exception: its sandbox points carry
+`acl_tags` and empty `acl_users` and `acl_groups`, so they are readable by
+nobody instead of by everyone the job-wide lists name; the record says so with
+`"rights": "none"` (otherwise `"job"`). Its `_collection_meta` record carries the
 target collection's `data_class` and a `sandbox` record:
 
 ```json
@@ -393,7 +397,7 @@ target collection's `data_class` and a `sandbox` record:
  "target_collection": "manuals", "connection": "primary", "status": "building",
  "created_at": "...", "expires_at": "...", "chunking": {...},
  "extraction": {"engine": "docling", "fallback": true}, "hybrid": false,
- "files": ["..."], "documents": 0, "chunks": 0, "indexed": [], "skipped": [],
+ "rights": "job", "files": ["..."], "documents": 0, "chunks": 0, "indexed": [], "skipped": [],
  "error": null, "data_class": "internal", "embedding_model": "nomic-embed-text"}
 ```
 

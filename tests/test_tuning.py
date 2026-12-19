@@ -7,6 +7,7 @@ from typing import Any
 
 import pytest
 
+from catalog.schema import JobConfig
 from engine.tuning import SANDBOX_PREFIX, TuningService
 from extract import DoclingClient
 
@@ -311,3 +312,33 @@ def test_a_cap_below_the_minimum_is_refused(api: ApiHarness) -> None:
         "/v1/sandbox", headers=AUTH, json={"job_id": "job-a", "chunking": {"max_chars": 50}}
     )
     assert response.status_code == 422
+
+
+# ── rights ───────────────────────────────────────────────────────────────────
+
+
+def test_a_sandbox_of_a_job_with_a_rights_provider_is_readable_by_nobody(
+    api: ApiHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _start(api, target={"collection": "col-a", "acl_tags": ["team:qa"], "acl_groups": ["/team"]})
+    # A provider derives the rights per folder at run time; the catalog's
+    # job-wide lists are wider than what the target collection holds.
+    monkeypatch.setattr(
+        JobConfig, "rights_provider", property(lambda _self: object()), raising=False
+    )
+    created = api.client.post("/v1/sandbox", headers=AUTH, json={"job_id": "job-a"}).json()
+    assert created["rights"] == "none"
+    done = _wait_sandbox(api, created["id"])
+    assert done["status"] == "ready", done
+    payloads = api.env.qdrant.payloads(created["collection"])
+    assert payloads
+    for payload in payloads:
+        assert payload["acl_users"] == []
+        assert payload["acl_groups"] == []
+        assert payload["acl_tags"] == ["team:qa"]
+
+
+def test_a_sandbox_of_a_job_without_a_provider_keeps_the_jobs_rights(api: ApiHarness) -> None:
+    _start(api, target={"collection": "col-a", "acl_groups": ["/team"]})
+    created = api.client.post("/v1/sandbox", headers=AUTH, json={"job_id": "job-a"}).json()
+    assert created["rights"] == "job"

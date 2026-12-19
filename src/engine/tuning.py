@@ -11,11 +11,14 @@ its run history.
 - A **sandbox** goes one step further: the same chunks are embedded with the
   job's model and written to a temporary collection ``_tune_<id>`` on the job's
   connection, with the job's access fields on every point, so a search can be
-  tried against them under the same rights. The collection's meta record holds
-  the target collection's ``data_class`` (so a search side treats the sandbox
-  like the collection it stands for) and the sandbox's own record: status,
-  counts and when it expires. A background sweep removes expired sandboxes;
-  it reads the meta records, so a restart forgets nothing.
+  tried against them under the same rights. A job whose source derives rights
+  per folder (a rights provider) gets empty ``acl_users`` and ``acl_groups``
+  instead: readable by nobody, never by more people than the target. The
+  collection's meta record holds the target collection's ``data_class`` (so a
+  search side treats the sandbox like the collection it stands for) and the
+  sandbox's own record: status, counts and when it expires. A background sweep
+  removes expired sandboxes; it reads the meta records, so a restart forgets
+  nothing.
 
 The leading underscore keeps the name out of reach of jobs (a job's collection
 must start with a letter or a digit), like the other system collections.
@@ -125,6 +128,30 @@ def effective_extraction(
     if extraction.engine == "docling" and not docling_configured:
         raise TuningError(DOCLING_NOT_CONFIGURED)
     return extraction
+
+
+def derives_rights(job: JobConfig) -> bool:
+    """True when the job's rights come from its source system at run time.
+
+    Such rights are not in the catalog, so ``TargetConfig.access_payload``
+    would hand the sandbox the job-wide lists, wider than the per-folder
+    rights of the target collection.
+    """
+    return getattr(job, "rights_provider", None) is not None
+
+
+def sandbox_access(job: JobConfig, rel_path: str) -> dict[str, list[str]]:
+    """The access fields of a sandbox point: the job's, or nobody's (fail closed)."""
+    if not derives_rights(job):
+        # The rights of the job, as a run would write them for this file.
+        return job.target.access_payload(rel_path)
+    payload: dict[str, list[str]] = {}
+    if job.target.acl_tags:
+        payload["acl_tags"] = list(job.target.acl_tags)
+    # Both lists present and empty: the consumer reads that as "nobody".
+    payload["acl_users"] = []
+    payload["acl_groups"] = []
+    return payload
 
 
 def _spread(files: list[ScannedFile], count: int) -> list[ScannedFile]:
@@ -329,6 +356,9 @@ class TuningService:
             "chunking": chosen.chunking.model_dump(),
             "extraction": chosen.extraction.model_dump(),
             "hybrid": job.target.hybrid,
+            # "job": the job's access fields; "none": readable by nobody, since
+            # the job derives its rights per folder at run time.
+            "rights": "none" if derives_rights(job) else "job",
             "files": [file.rel_path for file in chosen.files],
             "documents": 0,
             "chunks": 0,
@@ -431,8 +461,7 @@ class TuningService:
     ) -> list[PointStruct]:
         source = job.source_uri(file.rel_path)
         file_name = file.rel_path.rsplit("/", 1)[-1]
-        # The rights of the job, as a run would write them for this file.
-        access = job.target.access_payload(file.rel_path)
+        access = sandbox_access(job, file.rel_path)
         pages = page_ranges(processed.text, processed.page_starts or [], chunks)
         ingested_at = now_iso()
         points = []
