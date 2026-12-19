@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 
 from catalog.schema import JobConfig
-from engine.tuning import SANDBOX_PREFIX, TuningService
+from engine.tuning import SANDBOX_PREFIX, TuningError, TuningService
 from extract import DoclingClient
 
 from conftest import AUTH, ApiHarness
@@ -336,6 +336,81 @@ def test_a_sandbox_of_a_job_with_a_rights_provider_is_readable_by_nobody(
         assert payload["acl_users"] == []
         assert payload["acl_groups"] == []
         assert payload["acl_tags"] == ["team:qa"]
+
+
+def test_explicit_readers_replace_a_providers_empty_rights(
+    api: ApiHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _start(api, target={"collection": "col-a", "acl_tags": ["team:qa"], "acl_groups": ["/team"]})
+    monkeypatch.setattr(
+        JobConfig, "rights_provider", property(lambda _self: object()), raising=False
+    )
+    response = api.client.post(
+        "/v1/sandbox",
+        headers=AUTH,
+        json={
+            "job_id": "job-a",
+            "readers": {"users": ["admin", " admin ", "ops"], "groups": ["/tuning"]},
+        },
+    )
+    assert response.status_code == 202, response.text
+    created = response.json()
+    assert created["rights"] == "readers"
+    assert created["readers"] == {"users": ["admin", "ops"], "groups": ["/tuning"]}
+    done = _wait_sandbox(api, created["id"])
+    assert done["status"] == "ready", done
+    assert done["rights"] == "readers"
+    payloads = api.env.qdrant.payloads(created["collection"])
+    assert payloads
+    for payload in payloads:
+        assert payload["acl_users"] == ["admin", "ops"]
+        assert payload["acl_groups"] == ["/tuning"]
+        assert payload["acl_tags"] == ["team:qa"]
+
+
+def test_explicit_readers_replace_the_jobs_rights(api: ApiHarness) -> None:
+    _start(api, target={"collection": "col-a", "acl_users": ["someone"], "acl_groups": ["/team"]})
+    created = api.client.post(
+        "/v1/sandbox", headers=AUTH, json={"job_id": "job-a", "readers": {"users": ["admin"]}}
+    ).json()
+    assert created["rights"] == "readers"
+    done = _wait_sandbox(api, created["id"])
+    assert done["status"] == "ready", done
+    payloads = api.env.qdrant.payloads(created["collection"])
+    assert payloads
+    for payload in payloads:
+        assert payload["acl_users"] == ["admin"]
+        assert payload["acl_groups"] == []
+        assert "acl_tags" not in payload
+
+
+@pytest.mark.parametrize(
+    "readers",
+    [
+        {},
+        {"users": [], "groups": []},
+        {"users": [" "]},
+        {"users": ["admin"], "roles": ["x"]},
+        {"users": "admin"},
+    ],
+)
+def test_a_sandbox_refuses_readers_without_anyone(api: ApiHarness, readers: Any) -> None:
+    _start(api)
+    response = api.client.post(
+        "/v1/sandbox", headers=AUTH, json={"job_id": "job-a", "readers": readers}
+    )
+    assert response.status_code == 422, response.text
+    assert api.client.get("/v1/sandbox", headers=AUTH).json() == []
+
+
+def test_the_service_refuses_empty_readers(api: ApiHarness) -> None:
+    _start(api)
+    assert api.engine.tuning is not None
+    job = api.engine.get_job("job-a")
+    with pytest.raises(TuningError):
+        api.engine.tuning.create_sandbox(
+            job, files=[], sample=1, chunking=None, ttl_seconds=600, readers={"users": []}
+        )
 
 
 def test_a_sandbox_of_a_job_without_a_provider_keeps_the_jobs_rights(api: ApiHarness) -> None:

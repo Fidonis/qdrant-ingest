@@ -389,15 +389,35 @@ with the job's `hybrid` setting. A job whose source derives its rights per
 folder (`rights.provider`) is the exception: its sandbox points carry
 `acl_tags` and empty `acl_users` and `acl_groups`, so they are readable by
 nobody instead of by everyone the job-wide lists name; the record says so with
-`"rights": "none"` (otherwise `"job"`). Its `_collection_meta` record carries the
-target collection's `data_class` and a `sandbox` record:
+`"rights": "none"` (otherwise `"job"`).
+
+A request may name the sandbox's readers explicitly:
+
+```
+POST /v1/sandbox
+{"job_id": "manuals", "readers": {"users": ["jdoe"], "groups": ["/tuning"]}}
+```
+
+Every sandbox point then carries exactly these values in `acl_users` and
+`acl_groups` (sorted, without duplicates), in place of the job's rights or a
+provider's empty lists; `acl_tags` stay the job's. The record reports
+`"rights": "readers"` and the lists under `readers` (`null` without them).
+`readers` needs at least one user or group: `{}` or two empty lists are refused
+with `422`, as is an unknown field. This lets a measurement search the sandbox
+under its own identity on a search side that filters by `acl_users` and
+`acl_groups`, also for a job with a rights provider. The sandbox lives at most
+`ttl_seconds` and holds only the sample, so the readers should be the person
+running the measurement.
+
+Its `_collection_meta` record carries the target collection's `data_class` and
+a `sandbox` record:
 
 ```json
 {"id": "3f9c0a1b2d4e", "collection": "_tune_3f9c0a1b2d4e", "job_id": "manuals",
  "target_collection": "manuals", "connection": "primary", "status": "building",
  "created_at": "...", "expires_at": "...", "chunking": {...},
  "extraction": {"engine": "docling", "fallback": true}, "hybrid": false,
- "rights": "job", "files": ["..."], "documents": 0, "chunks": 0, "indexed": [], "skipped": [],
+ "rights": "job", "readers": null, "files": ["..."], "documents": 0, "chunks": 0, "indexed": [], "skipped": [],
  "error": null, "data_class": "internal", "embedding_model": "nomic-embed-text"}
 ```
 

@@ -13,7 +13,9 @@ its run history.
   connection, with the job's access fields on every point, so a search can be
   tried against them under the same rights. A job whose source derives rights
   per folder (a rights provider) gets empty ``acl_users`` and ``acl_groups``
-  instead: readable by nobody, never by more people than the target. The
+  instead: readable by nobody, never by more people than the target. A
+  request may name the sandbox's readers explicitly (``readers``); every point
+  then lists exactly them, whatever the job's rights are. The
   collection's meta record holds the target collection's ``data_class`` (so a
   search side treats the sandbox like the collection it stands for) and the
   sandbox's own record: status, counts and when it expires. A background sweep
@@ -140,12 +142,37 @@ def derives_rights(job: JobConfig) -> bool:
     return getattr(job, "rights_provider", None) is not None
 
 
-def sandbox_access(job: JobConfig, rel_path: str) -> dict[str, list[str]]:
-    """The access fields of a sandbox point: the job's, or nobody's (fail closed)."""
+def normalized_readers(readers: Mapping[str, Any] | None) -> dict[str, list[str]] | None:
+    """The explicit readers of a sandbox, sorted and de-duplicated; None when
+    the request names none. A reader list without a user and a group would
+    make the sandbox readable by nobody by accident, so it is refused."""
+    if readers is None:
+        return None
+    users = sorted({str(name).strip() for name in readers.get("users") or []} - {""})
+    groups = sorted({str(name).strip() for name in readers.get("groups") or []} - {""})
+    if not users and not groups:
+        raise TuningError("readers: name at least one user or group")
+    return {"users": users, "groups": groups}
+
+
+def sandbox_access(
+    job: JobConfig, rel_path: str, readers: Mapping[str, list[str]] | None = None
+) -> dict[str, list[str]]:
+    """The access fields of a sandbox point: the explicit readers, the job's,
+    or nobody's (fail closed)."""
+    if readers is not None:
+        # Exactly the named readers, in place of the job's or a provider's
+        # rights; the job's tags stay, as they do in every other case.
+        payload: dict[str, list[str]] = {}
+        if job.target.acl_tags:
+            payload["acl_tags"] = list(job.target.acl_tags)
+        payload["acl_users"] = list(readers.get("users", []))
+        payload["acl_groups"] = list(readers.get("groups", []))
+        return payload
     if not derives_rights(job):
         # The rights of the job, as a run would write them for this file.
         return job.target.access_payload(rel_path)
-    payload: dict[str, list[str]] = {}
+    payload = {}
     if job.target.acl_tags:
         payload["acl_tags"] = list(job.target.acl_tags)
     # Both lists present and empty: the consumer reads that as "nobody".
@@ -324,11 +351,13 @@ class TuningService:
         chunking: Mapping[str, Any] | None,
         ttl_seconds: int,
         extraction: Mapping[str, Any] | None = None,
+        readers: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         if not MIN_TTL_SECONDS <= ttl_seconds <= MAX_TTL_SECONDS:
             raise TuningError(
                 f"ttl_seconds must lie between {MIN_TTL_SECONDS} and {MAX_TTL_SECONDS}"
             )
+        explicit_readers = normalized_readers(readers)
         chosen = self._sample(job, files, sample, chunking, extraction)
         self.cleanup()
         if len(self.list_sandboxes()) >= MAX_SANDBOXES:
@@ -356,9 +385,15 @@ class TuningService:
             "chunking": chosen.chunking.model_dump(),
             "extraction": chosen.extraction.model_dump(),
             "hybrid": job.target.hybrid,
-            # "job": the job's access fields; "none": readable by nobody, since
-            # the job derives its rights per folder at run time.
-            "rights": "none" if derives_rights(job) else "job",
+            # "readers": exactly the readers the request named; "job": the
+            # job's access fields; "none": readable by nobody, since the job
+            # derives its rights per folder at run time.
+            "rights": (
+                "readers"
+                if explicit_readers is not None
+                else "none" if derives_rights(job) else "job"
+            ),
+            "readers": explicit_readers,
             "files": [file.rel_path for file in chosen.files],
             "documents": 0,
             "chunks": 0,
@@ -422,7 +457,16 @@ class TuningService:
                 vectors = embedder.embed_all(chunks, batch_size)
                 writer.upsert_points(
                     collection,
-                    self._points(job, record["id"], collection, file, processed, chunks, vectors),
+                    self._points(
+                        job,
+                        record["id"],
+                        collection,
+                        file,
+                        processed,
+                        chunks,
+                        vectors,
+                        readers=record.get("readers"),
+                    ),
                 )
                 record["documents"] += 1
                 record["indexed"].append(
@@ -458,10 +502,12 @@ class TuningService:
         processed: ProcessedFile,
         chunks: list[str],
         vectors: list[list[float]],
+        *,
+        readers: Mapping[str, list[str]] | None = None,
     ) -> list[PointStruct]:
         source = job.source_uri(file.rel_path)
         file_name = file.rel_path.rsplit("/", 1)[-1]
-        access = sandbox_access(job, file.rel_path)
+        access = sandbox_access(job, file.rel_path, readers)
         pages = page_ranges(processed.text, processed.page_starts or [], chunks)
         ingested_at = now_iso()
         points = []

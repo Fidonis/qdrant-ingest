@@ -183,6 +183,7 @@ def create_app(
                 chunking=body.chunking.overrides() if body.chunking else None,
                 extraction=body.extraction.overrides() if body.extraction else None,
                 ttl_seconds=body.ttl_seconds,
+                readers=body.readers.model_dump() if body.readers else None,
             )
         except TuningError as exc:
             raise HTTPException(status_code=exc.status, detail=str(exc)) from exc

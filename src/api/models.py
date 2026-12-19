@@ -2,8 +2,9 @@
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from catalog.schema import AclName
 from engine.tuning import MAX_SAMPLE_FILES, MAX_TTL_SECONDS, MIN_TTL_SECONDS
 
 
@@ -80,6 +81,25 @@ class ChunkPreviewRequest(_SampleRequest):
     max_chunks: int = Field(default=50, ge=1, le=500)
 
 
+class SandboxReaders(BaseModel):
+    """Who may read a sandbox: written as ``acl_users`` / ``acl_groups`` on
+    every sandbox point in place of the job's rights."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    users: list[AclName] = Field(default_factory=list, max_length=100)
+    groups: list[AclName] = Field(default_factory=list, max_length=100)
+
+    @model_validator(mode="after")
+    def _someone(self) -> "SandboxReaders":
+        if not self.users and not self.groups:
+            raise ValueError("readers must name at least one user or group")
+        return self
+
+
 class SandboxRequest(_SampleRequest):
     job_id: str
     ttl_seconds: int = Field(default=3600, ge=MIN_TTL_SECONDS, le=MAX_TTL_SECONDS)
+    # Explicit readers of the sandbox; left out, the job's rights apply (or
+    # nobody's, for a job with a rights provider).
+    readers: SandboxReaders | None = None
