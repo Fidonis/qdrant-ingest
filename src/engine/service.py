@@ -56,6 +56,10 @@ DOCUMENT_ORDERS = ("path", "recent")
 _DEPS_PROBE_INTERVAL = 15.0
 
 
+# mtime_ns and size of a watched file, None while it does not exist.
+_Stat = tuple[int, int] | None
+
+
 class UnknownJobError(Exception):
     """The job id is not in the active catalog."""
 
@@ -125,6 +129,10 @@ class JobEngine:
         reconciled = self._state.reconcile_interrupted_runs()
         if reconciled:
             log.info("reconciled %d interrupted run(s) from a previous life", reconciled)
+        # The files are stat'ed before the first load, not when the poll thread first
+        # runs: a change written in between would otherwise become the baseline and
+        # never be loaded.
+        baseline = self._config_stats()
         self._registry.reload(initial=True)
         self.reload_config(initial=True)
         self.scheduler.start()
@@ -137,7 +145,7 @@ class JobEngine:
                     self.trigger_run(job.id, "startup")
         if self._settings.jobs_reload_interval > 0:
             self._poll_thread = threading.Thread(
-                target=self._poll_config, name="config-poll", daemon=True
+                target=self._poll_config, args=(baseline,), name="config-poll", daemon=True
             )
             self._poll_thread.start()
         if self._dep_probes:
@@ -208,18 +216,25 @@ class JobEngine:
             )
         return result
 
-    def _poll_config(self) -> None:
+    def _config_stats(self) -> tuple[_Stat, _Stat, _Stat]:
+        """mtime and size of jobs.yaml, connections.yaml and secrets.yaml."""
+        return (
+            self._stat_of(Path(self._settings.jobs_file)),
+            self._stat_of(Path(self._settings.connections_file)),
+            self._stat_of(Path(self._settings.secrets_file)),
+        )
+
+    def _poll_config(self, baseline: tuple[_Stat, _Stat, _Stat]) -> None:
         """mtime+size poll — inotify over bind mounts is unreliable.
 
         Watches both the job catalog and connections.yaml; a change to either
         re-reads the connections and re-validates the catalog against them.
+        ``baseline`` holds the stats taken before the startup load.
         """
         jobs_path = Path(self._settings.jobs_file)
         conn_path = Path(self._settings.connections_file)
         secrets_path = Path(self._settings.secrets_file)
-        last_jobs = self._stat_of(jobs_path)
-        last_conn = self._stat_of(conn_path)
-        last_secrets = self._stat_of(secrets_path)
+        last_jobs, last_conn, last_secrets = baseline
         while not self._shutdown.wait(self._settings.jobs_reload_interval):
             current_conn = self._stat_of(conn_path)
             if current_conn != last_conn:
@@ -244,7 +259,7 @@ class JobEngine:
                 self.reload_config()
 
     @staticmethod
-    def _stat_of(path: Path) -> tuple[int, int] | None:
+    def _stat_of(path: Path) -> _Stat:
         try:
             stat = path.stat()
         except OSError:
