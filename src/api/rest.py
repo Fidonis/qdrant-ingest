@@ -166,6 +166,7 @@ def create_app(
                 files=request.files,
                 sample=request.sample,
                 chunking=request.chunking.overrides() if request.chunking else None,
+                extraction=request.extraction.overrides() if request.extraction else None,
                 max_chunks=request.max_chunks,
             )
         except TuningError as exc:
@@ -180,6 +181,7 @@ def create_app(
                 files=body.files,
                 sample=body.sample,
                 chunking=body.chunking.overrides() if body.chunking else None,
+                extraction=body.extraction.overrides() if body.extraction else None,
                 ttl_seconds=body.ttl_seconds,
             )
         except TuningError as exc:

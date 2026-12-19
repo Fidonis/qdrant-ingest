@@ -1,11 +1,13 @@
-"""Chunk preview and sandbox ingest: trying chunking settings on sample files.
+"""Chunk preview and sandbox ingest: trying chunking and extraction settings
+on sample files.
 
 Both work on files of a job as its last sync left them (or, for a local
 source, as they are) and never touch the job's collection, its state rows or
 its run history.
 
-- The **preview** extracts and chunks a few files with a parameter variant and
-  returns the chunks. Nothing is embedded or written.
+- The **preview** extracts and chunks a few files with a parameter variant
+  (chunking and extraction) and returns the chunks. Nothing is embedded or
+  written.
 - A **sandbox** goes one step further: the same chunks are embedded with the
   job's model and written to a temporary collection ``_tune_<id>`` on the job's
   connection, with the job's access fields on every point, so a search can be
@@ -32,12 +34,20 @@ from typing import Any
 from pydantic import ValidationError
 from qdrant_client.models import PointStruct
 
-from catalog.schema import ChunkingConfig, JobConfig, LocalSource
+from catalog.loader import DOCLING_NOT_CONFIGURED
+from catalog.schema import ChunkingConfig, ExtractionConfig, JobConfig, LocalSource
 from chunk.pages import page_ranges
 from config import Settings
 from embed.client import EmbedderProtocol
 from embed.data_class import resolve_data_class
-from extract import ProcessedFile, TikaClient, TikaError, process_file
+from extract import (
+    DoclingClient,
+    DoclingError,
+    ProcessedFile,
+    TikaClient,
+    TikaError,
+    process_file,
+)
 from sources import ScannedFile, scan_tree
 from state import now_iso
 from store import HybridUnsupportedError, QdrantWriter, point_id, point_vector
@@ -74,6 +84,7 @@ class UnknownSandboxError(Exception):
 class _Sample:
     job: JobConfig
     chunking: ChunkingConfig
+    extraction: ExtractionConfig
     files: list[ScannedFile]
 
 
@@ -92,6 +103,28 @@ def effective_chunking(job: JobConfig, variant: Mapping[str, Any] | None) -> Chu
     except ValidationError as exc:
         problems = "; ".join(error["msg"] for error in exc.errors())
         raise TuningError(f"chunking: {problems}") from exc
+
+
+def effective_extraction(
+    job: JobConfig, variant: Mapping[str, Any] | None, *, docling_configured: bool
+) -> ExtractionConfig:
+    """The job's extraction with the fields the variant sets laid over it.
+
+    docling is refused unless it is configured, exactly as the job loader
+    refuses it in a job.
+    """
+    extraction = job.extraction
+    if variant:
+        try:
+            extraction = ExtractionConfig.model_validate(
+                {**job.extraction.model_dump(), **variant}
+            )
+        except ValidationError as exc:
+            problems = "; ".join(error["msg"] for error in exc.errors())
+            raise TuningError(f"extraction: {problems}") from exc
+    if extraction.engine == "docling" and not docling_configured:
+        raise TuningError(DOCLING_NOT_CONFIGURED)
+    return extraction
 
 
 def _spread(files: list[ScannedFile], count: int) -> list[ScannedFile]:
@@ -116,10 +149,12 @@ class TuningService:
         writer_for: Callable[[str], QdrantWriter],
         connection_names: Callable[[], set[str]],
         *,
+        docling: DoclingClient | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(tz=UTC),
     ) -> None:
         self._settings = settings
         self._tika = tika
+        self._docling = docling
         self._embedder_factory = embedder_factory
         self._writer_for = writer_for
         self._connection_names = connection_names
@@ -136,9 +171,14 @@ class TuningService:
         files: list[str],
         sample: int,
         variant: Mapping[str, Any] | None,
+        extraction: Mapping[str, Any] | None = None,
     ) -> _Sample:
         if len(files) > MAX_SAMPLE_FILES:
             raise TuningError(f"at most {MAX_SAMPLE_FILES} files per request")
+        chunking = effective_chunking(job, variant)
+        extraction_config = effective_extraction(
+            job, extraction, docling_configured=self._docling is not None
+        )
         scanned = scan_tree(_scan_root(job, self._settings), job.filters)
         if not scanned:
             raise TuningError(
@@ -158,7 +198,9 @@ class TuningService:
             chosen = [by_path[name] for name in dict.fromkeys(files)]
         else:
             chosen = _spread(scanned, max(1, min(sample, MAX_SAMPLE_FILES)))
-        return _Sample(job=job, chunking=effective_chunking(job, variant), files=chosen)
+        return _Sample(
+            job=job, chunking=chunking, extraction=extraction_config, files=chosen
+        )
 
     def _process(self, sample: _Sample, file: ScannedFile) -> tuple[ProcessedFile | None, str]:
         """Extract and chunk one file; (None, reason) when it yields nothing."""
@@ -167,9 +209,15 @@ class TuningService:
             return None, "too_large"
         try:
             processed = process_file(
-                file.abs_path, file.rel_path, sample.chunking, self._settings, self._tika
+                file.abs_path,
+                file.rel_path,
+                sample.chunking,
+                self._settings,
+                self._tika,
+                extraction=sample.extraction,
+                docling=self._docling,
             )
-        except TikaError as exc:
+        except (TikaError, DoclingError) as exc:
             return None, f"failed_extract: {exc}"
         if processed.status != "ok":
             return processed, processed.status
@@ -185,8 +233,9 @@ class TuningService:
         sample: int,
         chunking: Mapping[str, Any] | None,
         max_chunks: int,
+        extraction: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        chosen = self._sample(job, files, sample, chunking)
+        chosen = self._sample(job, files, sample, chunking, extraction)
         limit = max(1, min(max_chunks, MAX_PREVIEW_CHUNKS))
         results: list[dict[str, Any]] = []
         sizes: list[int] = []
@@ -199,6 +248,7 @@ class TuningService:
                 "error": status.split(": ", 1)[1] if ":" in status else None,
                 "media_type": processed.media_type if processed else None,
                 "extraction": processed.extraction if processed else None,
+                "notes": list(processed.notes) if processed else [],
                 "chunk_count": 0,
                 "truncated": False,
                 "chunks": [],
@@ -221,9 +271,11 @@ class TuningService:
                     )
                 sizes.extend(len(chunk) for chunk in processed.chunks)
             results.append(entry)
+        self._clear_docling(chosen)
         return {
             "job_id": job.id,
             "chunking": chosen.chunking.model_dump(),
+            "extraction": chosen.extraction.model_dump(),
             "files": results,
             "summary": {
                 "files": len(results),
@@ -244,12 +296,13 @@ class TuningService:
         sample: int,
         chunking: Mapping[str, Any] | None,
         ttl_seconds: int,
+        extraction: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         if not MIN_TTL_SECONDS <= ttl_seconds <= MAX_TTL_SECONDS:
             raise TuningError(
                 f"ttl_seconds must lie between {MIN_TTL_SECONDS} and {MAX_TTL_SECONDS}"
             )
-        chosen = self._sample(job, files, sample, chunking)
+        chosen = self._sample(job, files, sample, chunking, extraction)
         self.cleanup()
         if len(self.list_sandboxes()) >= MAX_SANDBOXES:
             raise TuningError(
@@ -274,10 +327,13 @@ class TuningService:
             "created_at": now.isoformat(),
             "expires_at": (now + timedelta(seconds=ttl_seconds)).isoformat(),
             "chunking": chosen.chunking.model_dump(),
+            "extraction": chosen.extraction.model_dump(),
             "hybrid": job.target.hybrid,
             "files": [file.rel_path for file in chosen.files],
             "documents": 0,
             "chunks": 0,
+            # One entry per indexed document: which extractor produced it.
+            "indexed": [],
             "skipped": [],
             "error": None,
         }
@@ -339,6 +395,14 @@ class TuningService:
                     self._points(job, record["id"], collection, file, processed, chunks, vectors),
                 )
                 record["documents"] += 1
+                record["indexed"].append(
+                    {
+                        "rel_path": file.rel_path,
+                        "extraction": processed.extraction,
+                        "chunks": len(chunks),
+                        "notes": list(processed.notes),
+                    }
+                )
                 total += len(chunks)
                 record["chunks"] = total
             record["status"] = "ready"
@@ -347,6 +411,7 @@ class TuningService:
             record["status"] = "failed"
             record["error"] = f"{type(exc).__name__}: {exc}"
         finally:
+            self._clear_docling(sample)
             with self._lock:
                 self._building.pop(record["id"], None)
         try:
@@ -389,6 +454,7 @@ class TuningService:
                 "file_size": file.size,
                 "ingested_at": ingested_at,
                 "embedding_model": job.embedding.model,
+                "extraction": processed.extraction,
             }
             page = pages[index]
             if page is not None:
@@ -403,6 +469,11 @@ class TuningService:
                 )
             )
         return points
+
+    def _clear_docling(self, sample: _Sample) -> None:
+        """Drop results of docling tasks given up on, as a run does at its end."""
+        if self._docling is not None and sample.extraction.engine == "docling":
+            self._docling.clear_stale_results(self._settings.docling_timeout + 60.0)
 
     # ── reading and removing ─────────────────────────────────────────────────
 

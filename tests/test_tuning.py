@@ -1,12 +1,17 @@
 """Chunk preview and sandbox ingest for tuning the chunking of a job."""
 
 import time
+from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import pytest
+
 from engine.tuning import SANDBOX_PREFIX, TuningService
+from extract import DoclingClient
 
 from conftest import AUTH, ApiHarness
+from fakes.docling import FakeDocling
 
 
 def _start(api: ApiHarness, **job: Any) -> None:
@@ -177,3 +182,132 @@ def test_a_hybrid_sandbox_needs_the_bm25_model(api: ApiHarness) -> None:
     assert response.status_code == 409
     assert "1.15.3" in response.json()["detail"]
     assert api.client.get("/v1/sandbox", headers=AUTH).json() == []
+
+
+# ── extraction variants ──────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def docling(api: ApiHarness) -> Iterator[FakeDocling]:
+    """docling-serve configured for the tuning service."""
+    fake = FakeDocling()
+    client = DoclingClient(
+        "http://docling.test", transport=fake.transport(), sleep=lambda _delay: None
+    )
+    tuning = api.engine.tuning
+    assert isinstance(tuning, TuningService)
+    tuning._docling = client  # noqa: SLF001 - wired by main.py in production
+    yield fake
+    client.close()
+
+
+def test_a_docling_sandbox_needs_docling(api: ApiHarness) -> None:
+    _start(api)
+    response = api.client.post(
+        "/v1/sandbox", headers=AUTH, json={"job_id": "job-a", "extraction": {"engine": "docling"}}
+    )
+    assert response.status_code == 422
+    assert "QI_DOCLING_URL" in response.json()["detail"]
+    assert api.client.get("/v1/sandbox", headers=AUTH).json() == []
+
+
+def test_an_unknown_extraction_engine_is_refused(api: ApiHarness) -> None:
+    _start(api)
+    response = api.client.post(
+        "/v1/sandbox", headers=AUTH, json={"job_id": "job-a", "extraction": {"engine": "ocr"}}
+    )
+    assert response.status_code == 422
+
+
+def test_a_sandbox_extracts_with_docling_and_reports_the_extractor(
+    api: ApiHarness, docling: FakeDocling
+) -> None:
+    _start(api)
+    docling.markdown["offer.pdf"] = "# Offer\n\n| item | price |\n|---|---|\n| A | 10 |"
+    (api.env.docs_dir / "offer.pdf").write_bytes(b"%PDF-sample")
+    response = api.client.post(
+        "/v1/sandbox",
+        headers=AUTH,
+        json={
+            "job_id": "job-a",
+            "files": ["offer.pdf", "a/guide.md"],
+            "extraction": {"engine": "docling", "fallback": False},
+        },
+    )
+    assert response.status_code == 202, response.text
+    created = response.json()
+    assert created["extraction"] == {"engine": "docling", "fallback": False}
+
+    done = _wait_sandbox(api, created["id"])
+    assert done["status"] == "ready", done
+    by_file = {entry["rel_path"]: entry for entry in done["indexed"]}
+    assert by_file["offer.pdf"]["extraction"] == "docling"
+    assert by_file["a/guide.md"]["extraction"] == "native"
+    assert sum(entry["chunks"] for entry in done["indexed"]) == done["chunks"]
+    payloads = api.env.qdrant.payloads(created["collection"])
+    assert {p["rel_path"]: p["extraction"] for p in payloads}["offer.pdf"] == "docling"
+    assert api.env.tika.calls == 0
+    # Results of tasks given up on are cleared, as after a run.
+    assert docling.cleared
+
+
+def test_a_docling_failure_without_fallback_skips_the_file(
+    api: ApiHarness, docling: FakeDocling
+) -> None:
+    _start(api)
+    docling.task_failure = "damaged file"
+    (api.env.docs_dir / "offer.pdf").write_bytes(b"%PDF-sample")
+    created = api.client.post(
+        "/v1/sandbox",
+        headers=AUTH,
+        json={
+            "job_id": "job-a",
+            "files": ["offer.pdf"],
+            "extraction": {"engine": "docling", "fallback": False},
+        },
+    ).json()
+    done = _wait_sandbox(api, created["id"])
+    assert done["status"] == "ready"
+    assert done["indexed"] == []
+    assert done["skipped"][0]["rel_path"] == "offer.pdf"
+    assert done["skipped"][0]["reason"].startswith("failed_extract")
+
+
+def test_a_variant_caps_the_chunks_at_max_chars(api: ApiHarness) -> None:
+    _start(api)
+    body = api.client.post(
+        "/v1/jobs/job-a/chunk-preview",
+        headers=AUTH,
+        json={"files": ["a/guide.md"], "chunking": {"max_chars": 200}},
+    ).json()
+    assert body["chunking"]["max_chars"] == 200
+    assert body["extraction"] == {"engine": "tika", "fallback": True}
+    assert all(chunk["chars"] <= 200 for chunk in body["files"][0]["chunks"])
+
+    created = api.client.post(
+        "/v1/sandbox", headers=AUTH, json={"job_id": "job-a", "chunking": {"max_chars": 200}}
+    ).json()
+    assert created["chunking"]["max_chars"] == 200
+    assert _wait_sandbox(api, created["id"])["status"] == "ready"
+    payloads = api.env.qdrant.payloads(created["collection"])
+    assert all(len(p["text"]) <= 200 for p in payloads)
+
+
+def test_a_variant_can_lift_the_jobs_cap(api: ApiHarness) -> None:
+    _start(api, chunking={"max_chars": 300})
+    kept = api.client.post(
+        "/v1/jobs/job-a/chunk-preview", headers=AUTH, json={"chunking": {"words": 100}}
+    ).json()
+    assert kept["chunking"]["max_chars"] == 300
+    lifted = api.client.post(
+        "/v1/jobs/job-a/chunk-preview", headers=AUTH, json={"chunking": {"max_chars": None}}
+    ).json()
+    assert lifted["chunking"]["max_chars"] is None
+
+
+def test_a_cap_below_the_minimum_is_refused(api: ApiHarness) -> None:
+    _start(api)
+    response = api.client.post(
+        "/v1/sandbox", headers=AUTH, json={"job_id": "job-a", "chunking": {"max_chars": 50}}
+    )
+    assert response.status_code == 422

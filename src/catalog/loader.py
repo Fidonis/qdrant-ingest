@@ -164,15 +164,12 @@ def _validate_local_path(job: JobConfig, settings: Settings) -> list[CatalogIssu
     return []
 
 
+DOCLING_NOT_CONFIGURED = "extraction.engine is docling but QI_DOCLING_URL is not set"
+
+
 def _validate_extraction(job: JobConfig, settings: Settings) -> list[CatalogIssue]:
     if job.extraction.engine == "docling" and not settings.docling_url.strip():
-        return [
-            CatalogIssue(
-                job.id,
-                "extraction.engine",
-                "extraction.engine is docling but QI_DOCLING_URL is not set",
-            )
-        ]
+        return [CatalogIssue(job.id, "extraction.engine", DOCLING_NOT_CONFIGURED)]
     return []
 
 

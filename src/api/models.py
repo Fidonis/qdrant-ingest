@@ -37,6 +37,26 @@ class ChunkingVariant(BaseModel):
     strategy: Literal["auto", "markdown", "paragraph", "sheet_rows", "slide"] | None = None
     words: int | None = Field(default=None, ge=1)
     overlap: int | None = Field(default=None, ge=0)
+    # An explicit null removes a cap the job sets; left out, the job's cap stays.
+    max_chars: int | None = Field(default=None, ge=200)
+
+    def overrides(self) -> dict[str, Any]:
+        # null means "the job's value", except for max_chars, where it is the
+        # value "no cap"; a field left out always keeps the job's value.
+        return {
+            key: value
+            for key, value in self.model_dump(exclude_unset=True).items()
+            if value is not None or key == "max_chars"
+        }
+
+
+class ExtractionVariant(BaseModel):
+    """An extraction variant: every field optional, laid over the job's."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    engine: Literal["tika", "docling"] | None = None
+    fallback: bool | None = None
 
     def overrides(self) -> dict[str, Any]:
         return self.model_dump(exclude_none=True)
@@ -49,8 +69,10 @@ class _SampleRequest(BaseModel):
     # Empty: `sample` files spread over the job's scan.
     files: list[str] = Field(default_factory=list, max_length=MAX_SAMPLE_FILES)
     sample: int = Field(default=3, ge=1, le=MAX_SAMPLE_FILES)
-    # Laid over the job's chunking; fields left out keep the job's value.
+    # Laid over the job's chunking and extraction; fields left out keep the
+    # job's value.
     chunking: ChunkingVariant | None = None
+    extraction: ExtractionVariant | None = None
 
 
 class ChunkPreviewRequest(_SampleRequest):

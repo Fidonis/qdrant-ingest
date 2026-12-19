@@ -127,6 +127,7 @@ def build_engine(settings: Settings, metrics: Metrics) -> JobEngine:
             embedder_for,
             registry.writer,
             registry.names,
+            docling=docling,
         ),
     )
 
