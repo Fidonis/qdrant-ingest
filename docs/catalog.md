@@ -89,9 +89,11 @@ A file or folder name can name a person or a confidential matter, so every
 tool that returns runs is declared `confidential`.
 
 `trigger_reindex` acts on the job named by `job_id`. Repeating it is harmless:
-while the job's run is still active the repeat answers `already_running`, and a
-later repeat starts a run that skips every unchanged document. It never picks a
-mode more destructive than the job allows (see [modes.md](modes.md)).
+while the job's run is still active the repeat answers `already_running`. A
+later repeat starts another run that leaves the index as the first one did: an
+`upsert` or `append` run skips every unchanged document, a `full` run writes
+the job's points again with the same content. It never picks a mode more
+destructive than the job allows (see [modes.md](modes.md)).
 
 `reload_ingest_config` re-reads the job catalog the operator maintains and
 writes nothing; a repeated call reads the same file again. It is therefore
