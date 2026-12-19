@@ -8,7 +8,7 @@ import hashlib
 import math
 import random
 
-from embed.client import EmbeddingUnavailableError
+from embed.client import EmbeddingInputTooLongError, EmbeddingUnavailableError
 
 
 class FakeEmbeddings:
@@ -19,6 +19,9 @@ class FakeEmbeddings:
         self.fail = False
         # When set, embed_all raises once this many texts have been embedded.
         self.fail_after_texts: int | None = None
+        # When set, a request holding a text longer than this is rejected as a
+        # real server rejects an input above the model's context.
+        self.max_chars: int | None = None
 
     def vector_for(self, text: str) -> list[float]:
         seed = int.from_bytes(hashlib.sha256(text.encode("utf-8")).digest()[:8], "big")
@@ -40,6 +43,8 @@ class FakeEmbeddings:
             and len(self.texts_embedded) >= self.fail_after_texts
         ):
             raise EmbeddingUnavailableError("embedding endpoint died mid-run")
+        if self.max_chars is not None and any(len(text) > self.max_chars for text in texts):
+            raise EmbeddingInputTooLongError("input is larger than the max context size")
         self.calls += 1
         self.texts_embedded.extend(texts)
         return [self.vector_for(text) for text in texts]

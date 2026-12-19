@@ -156,3 +156,55 @@ def test_turning_the_table_option_on_leaves_other_files_alone(engine: EngineHarn
 
     assert run.docs_indexed == 1
     assert run.docs_unchanged == 1
+
+
+LONG_ROWS = "Article;Description\n" + "".join(
+    f"A-{n};" + " ".join(f"word{n}-{i}" for i in range(60)) + "\n" for n in (1, 2)
+)
+
+
+def test_max_chars_caps_row_chunks_and_each_piece_keeps_its_row(
+    engine: EngineHarness,
+) -> None:
+    engine.write_doc("long.csv", LONG_ROWS)
+    job = engine.local_job(chunking={"table": {"unit": "row"}, "max_chars": 200})
+
+    run = engine.runner.run_job(job, "manual_rest")
+
+    assert run.status == "success"
+    points = engine.payloads()
+    assert all(len(point["text"]) <= 200 for point in points)
+    rows = {point["table_row"] for point in points}
+    assert rows == {1, 2}
+    assert len(points) > 2
+
+
+def test_a_row_chunk_split_by_the_endpoint_keeps_its_row(engine: EngineHarness) -> None:
+    engine.write_doc("long.csv", LONG_ROWS)
+    engine.embeddings.max_chars = 300
+    job = engine.local_job(chunking={"table": {"unit": "row"}})
+
+    run = engine.runner.run_job(job, "manual_rest")
+
+    assert run.status == "success"
+    points = engine.payloads()
+    assert len(points) > 2
+    assert {point["table_row"] for point in points} == {1, 2}
+    assert all(len(point["text"]) <= 300 for point in points)
+
+
+def test_a_sheet_converted_by_docling_keeps_its_own_chunks() -> None:
+    from catalog.schema import ChunkingConfig
+    from extract.router import ProcessedFile
+    from extract.tables import apply_table_options
+
+    processed = ProcessedFile(
+        status="ok",
+        chunks=["| Article | Name |\n|-|-|\n| A-100 | Hex bolt |"],
+        text="| Article | Name |\n|-|-|\n| A-100 | Hex bolt |",
+        format_class="spreadsheet_tika",
+        extraction="docling",
+    )
+    chunking = ChunkingConfig.model_validate({"table": {"unit": "row"}})
+
+    assert apply_table_options(processed, "prices.xlsx", chunking) is processed

@@ -1,7 +1,9 @@
 """JWKS-backed token validation."""
 
+import httpx
 import pytest
 
+from config import Settings
 from mcp_app import InvalidTokenError, OIDCValidator
 
 from fakes.oidc import AUDIENCE, ISSUER, OPERATOR_ROLE, FakeIssuer
@@ -100,3 +102,108 @@ async def test_caches_avoid_refetching(issuer: FakeIssuer) -> None:
         await validator.validate(issuer.token())
     assert issuer.discovery_calls == 1
     assert issuer.jwks_calls == 1
+
+
+# ── internal key retrieval ───────────────────────────────────────────────────
+
+INTERNAL = "https://keycloak:8443/realms/papaia"
+
+
+def _internal_transport(issuer: FakeIssuer, *, internal_issuer: str = INTERNAL) -> tuple[
+    httpx.MockTransport, list[str]
+]:
+    """Serves discovery and keys on the internal host only; the public issuer
+    host is unreachable, as in a container on an internal network."""
+    requested: list[str] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        requested.append(str(request.url))
+        if request.url.host != "keycloak":
+            raise httpx.ConnectError("no route to host", request=request)
+        path = request.url.path
+        if path.endswith("/.well-known/openid-configuration"):
+            # An internal discovery document names the internal host.
+            return httpx.Response(
+                200,
+                json={
+                    "issuer": internal_issuer,
+                    "jwks_uri": f"{INTERNAL}/protocol/openid-connect/certs",
+                },
+            )
+        if path.endswith("/certs"):
+            return httpx.Response(200, json=issuer.jwks())
+        return httpx.Response(404)
+
+    return httpx.MockTransport(handler), requested
+
+
+async def test_internal_jwks_url_validates_without_the_public_issuer(
+    issuer: FakeIssuer,
+) -> None:
+    transport, requested = _internal_transport(issuer)
+    validator = OIDCValidator(
+        ISSUER,
+        AUDIENCE,
+        transport=transport,
+        jwks_url=f"{INTERNAL}/protocol/openid-connect/certs",
+    )
+    claims = await validator.validate(issuer.token(sub="alice"))
+    assert claims.sub == "alice"
+    # Only the keys were fetched, and only internally; no discovery at all.
+    assert requested == [f"{INTERNAL}/protocol/openid-connect/certs"]
+
+
+async def test_internal_jwks_url_keeps_the_public_issuer_check(issuer: FakeIssuer) -> None:
+    transport, _ = _internal_transport(issuer)
+    validator = OIDCValidator(
+        ISSUER,
+        AUDIENCE,
+        transport=transport,
+        jwks_url=f"{INTERNAL}/protocol/openid-connect/certs",
+    )
+    with pytest.raises(InvalidTokenError):
+        await validator.validate(issuer.token(issuer=INTERNAL))
+    with pytest.raises(InvalidTokenError):
+        await validator.validate(issuer.token(issuer="https://evil.test"))
+
+
+async def test_internal_discovery_url_finds_the_keys_but_not_the_issuer(
+    issuer: FakeIssuer,
+) -> None:
+    transport, requested = _internal_transport(issuer)
+    validator = OIDCValidator(
+        ISSUER,
+        AUDIENCE,
+        transport=transport,
+        discovery_url=f"{INTERNAL}/.well-known/openid-configuration",
+    )
+    claims = await validator.validate(issuer.token(sub="bob"))
+    assert claims.sub == "bob"
+    assert all(url.startswith(INTERNAL) for url in requested)
+    # The internal document names the internal issuer; tokens of that issuer
+    # are still refused, the public one from OIDC_ISSUER is what counts.
+    with pytest.raises(InvalidTokenError):
+        await validator.validate(issuer.token(issuer=INTERNAL))
+
+
+async def test_without_internal_urls_the_public_issuer_is_used(issuer: FakeIssuer) -> None:
+    transport, requested = _internal_transport(issuer)
+    validator = OIDCValidator(ISSUER, AUDIENCE, transport=transport)
+    with pytest.raises(httpx.ConnectError):
+        await validator.validate(issuer.token())
+    assert requested == [f"{ISSUER}/.well-known/openid-configuration"]
+
+
+def test_settings_read_the_internal_urls() -> None:
+    settings = Settings.model_validate(
+        {
+            "QI_OIDC_JWKS_URL": f"{INTERNAL}/protocol/openid-connect/certs",
+            "QI_OIDC_DISCOVERY_URL": f"{INTERNAL}/.well-known/openid-configuration",
+        }
+    )
+    assert settings.oidc_jwks_url.startswith(INTERNAL)
+    assert settings.oidc_discovery_url.endswith("/openid-configuration")
+    assert Settings().oidc_jwks_url == ""
+    # The stack-wide unprefixed name does not switch it on.
+    unprefixed = Settings.model_validate({"OIDC_JWKS_URL": f"{INTERNAL}/certs"})
+    assert unprefixed.oidc_jwks_url == ""

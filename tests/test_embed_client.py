@@ -6,6 +6,7 @@ import httpx
 import pytest
 
 from embed import EmbeddingClient, EmbeddingUnavailableError
+from embed.client import EmbeddingInputTooLongError
 
 
 class StubEndpoint:
@@ -97,3 +98,33 @@ def test_empty_input_needs_no_request() -> None:
     stub = StubEndpoint()
     assert _client(stub).embed_batch([]) == []
     assert stub.requests == []
+
+
+def test_input_above_the_context_is_reported_without_retries() -> None:
+    # What LocalAI answers through LiteLLM for an input above nomic-embed-text's
+    # 2048 tokens: a 500, not a 400.
+    class TooLong(StubEndpoint):
+        def _handle(self, request: httpx.Request) -> httpx.Response:
+            self.requests.append({})
+            return httpx.Response(
+                500,
+                json={
+                    "error": {
+                        "message": "input (2182 tokens) is larger than the max context "
+                        "size (2048 tokens). skipping"
+                    }
+                },
+            )
+
+    stub = TooLong()
+    client = _client(stub)
+    with pytest.raises(EmbeddingInputTooLongError):
+        client.embed_batch(["x" * 9000])
+    assert len(stub.requests) == 1
+
+
+def test_other_server_errors_still_retry_and_abort() -> None:
+    stub = StubEndpoint()
+    stub.status_queue = [500, 500, 500]
+    with pytest.raises(EmbeddingUnavailableError):
+        _client(stub).embed_batch(["text"])

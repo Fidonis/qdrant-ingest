@@ -8,6 +8,7 @@ import dataclasses
 from pathlib import Path
 
 from catalog.schema import ChunkingConfig
+from chunk.cap import split_text
 from chunk.table import chunk_tables, parse_delimited, parse_tika_sheets
 from extract.router import ProcessedFile, classify
 
@@ -25,12 +26,16 @@ def apply_table_options(
     """The file re-chunked by table rows, or unchanged when the option does not apply.
 
     Applies to spreadsheet and CSV/TSV files whose strategy is ``auto`` or
-    ``sheet_rows``; an explicit other strategy keeps its own chunker.
+    ``sheet_rows``; an explicit other strategy keeps its own chunker. A sheet
+    converted by docling is markdown, which its own chunker already cuts into row
+    groups with the header, so it stays as it is. ``chunking.max_chars`` caps the
+    row chunks too; each piece of a split chunk keeps that chunk's fields.
     """
     table = chunking.table
     if (
         table is None
         or processed.status != "ok"
+        or processed.extraction == "docling"
         or processed.format_class not in _TABLE_CLASSES
         or chunking.strategy not in ("auto", "sheet_rows")
     ):
@@ -48,8 +53,14 @@ def apply_table_options(
     )
     if not chunks:
         return processed
-    return dataclasses.replace(
-        processed,
-        chunks=[chunk.text for chunk in chunks],
-        chunk_payloads=[chunk.payload for chunk in chunks],
-    )
+    texts: list[str] = []
+    payloads: list[dict[str, object]] = []
+    for chunk in chunks:
+        pieces = (
+            split_text(chunk.text, chunking.max_chars)
+            if chunking.max_chars is not None and len(chunk.text) > chunking.max_chars
+            else [chunk.text]
+        )
+        texts.extend(pieces)
+        payloads.extend(dict(chunk.payload) for _ in pieces)
+    return dataclasses.replace(processed, chunks=texts, chunk_payloads=payloads)

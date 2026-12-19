@@ -115,15 +115,13 @@ def test_a_lower_version_arriving_after_a_higher_one_is_still_applied(
     """Versions come from parallel branches: v4 and v5 may land after v6 ran."""
     from state import migrations
 
+    full = migrations.MIGRATIONS
     db_path = tmp_path / "ingest.db"
-    StateStore(db_path).close()  # 1, 2, 3 and 6 applied
-    late = (
-        (4, ("CREATE TABLE late_four (x TEXT)",)),
-        (5, ("CREATE TABLE late_five (x TEXT)",)),
-    )
     monkeypatch.setattr(
-        migrations, "MIGRATIONS", tuple(sorted(migrations.MIGRATIONS + late))
+        migrations, "MIGRATIONS", tuple(m for m in full if m[0] not in (4, 5))
     )
+    StateStore(db_path).close()  # 1, 2, 3 and 6 applied
+    monkeypatch.setattr(migrations, "MIGRATIONS", full)
 
     StateStore(db_path).close()
     StateStore(db_path).close()  # and only once
@@ -131,7 +129,9 @@ def test_a_lower_version_arriving_after_a_higher_one_is_still_applied(
     conn = sqlite3.connect(db_path)
     try:
         tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master")}
-        assert {"late_four", "late_five"} <= tables
+        assert "job_rights" in tables
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(documents)")}
+        assert "extraction" in columns
         assert migrations.applied_versions(conn) == {1, 2, 3, 4, 5, 6}
         assert current_version(conn) == 6
     finally:
@@ -153,7 +153,7 @@ def test_a_database_from_before_the_record_counts_its_stored_version(tmp_path: P
 
     conn = sqlite3.connect(db_path)
     try:
-        assert applied_versions(conn) == {1, 2, 3, 6}
+        assert applied_versions(conn) == {1, 2, 3, 4, 5, 6}
         assert current_version(conn) == LATEST_VERSION
     finally:
         conn.close()
@@ -163,8 +163,35 @@ def test_an_unknown_recorded_version_is_refused(tmp_path: Path) -> None:
     db_path = tmp_path / "ingest.db"
     StateStore(db_path).close()
     conn = sqlite3.connect(db_path)
-    conn.execute("INSERT INTO schema_migrations (version) VALUES (5)")
+    conn.execute("INSERT INTO schema_migrations (version) VALUES (7)")
     conn.commit()
     conn.close()
     with pytest.raises(SchemaVersionError):
         StateStore(db_path)
+
+
+def test_a_v3_database_gains_the_extraction_column_as_null(tmp_path: Path) -> None:
+    """Rows written before the extractor was recorded answer None, not a guess."""
+    from state.migrations import _V1, _V2, _V3
+
+    db_path = tmp_path / "ingest.db"
+    conn = sqlite3.connect(db_path, isolation_level=None)
+    for statement in (*_V1, *_V2, *_V3):
+        conn.execute(statement)
+    conn.execute("INSERT INTO schema_meta (key, value) VALUES ('schema_version', '3')")
+    conn.execute(
+        "INSERT INTO documents (job_id, collection, source, rel_path, size, mtime_ns, "
+        "content_sha, params_sha, status, last_run_id, indexed_at) VALUES "
+        "('job-a', 'col-a', 'local://a/x.pdf', 'x.pdf', 1, 1, 'c', 'p', 'indexed', 'r', "
+        "'2026-08-01T00:00:00+00:00')"
+    )
+    conn.close()
+
+    store = StateStore(db_path)
+    try:
+        row = store.get_document("job-a", "local://a/x.pdf")
+        assert row is not None
+        assert row.extraction is None
+        assert row.params_sha == "p"
+    finally:
+        store.close()

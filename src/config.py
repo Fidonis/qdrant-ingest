@@ -48,6 +48,22 @@ class Settings(BaseSettings):
     # connections_secret, like the connection api-keys. See catalog.secret_store.
     secrets_file: str = "/config/catalog/secrets.yaml"
 
+    # Connection registry (papaia Connect)
+    #
+    # `${connect:<account>}` is answered by the registry at connect_url, with a
+    # token of the service account connect_client_id (client credentials at
+    # connect_token_url). Empty connect_url: no registry, such references are
+    # load errors. See catalog.connect_http.
+    connect_url: str = ""
+    connect_token_url: str = ""
+    connect_client_id: str = "svc-rag-ingest"
+    connect_client_secret: str = ""
+    connect_service: str = "rag"
+    connect_ca_file: str = ""
+    connect_client_cert: str = ""
+    connect_client_key: str = ""
+    connect_timeout: float = 15.0
+
     # Job catalog
     #
     # The catalog lives in its own subdirectory of the config bundle, next to
@@ -66,6 +82,17 @@ class Settings(BaseSettings):
     tika_pdf_ocr_strategy: str = "auto"
     tika_sniff_unknown: bool = False
     min_chars_per_page: int = 100
+
+    # Docling (optional second extractor, selected per job with extraction.engine)
+    #
+    # Empty url = not configured: a job that asks for docling is refused at load.
+    # docling-serve converts layout, tables and reading order to markdown; the
+    # ingester chunks that markdown itself, so no tokenizer is ever downloaded.
+    docling_url: str = ""
+    docling_api_key: str = ""
+    docling_timeout: float = 900.0
+    docling_poll_wait: float = 5.0
+    docling_ocr_languages: str = "de,en"
 
     # Extraction limits and chunking
     max_file_bytes: int = 209_715_200
@@ -95,6 +122,12 @@ class Settings(BaseSettings):
     oidc_audience: str = "mcp-qdrant-ingest"
     oidc_operator_role: str = "qdrant-ingest-operator"
     oidc_jwks_cache_ttl: int = 3600
+    # Internal addresses for the signing keys, for a container without a route to
+    # the public issuer URL. Only the prefixed names: a stack may define an
+    # unprefixed OIDC_JWKS_URL for other services, with a certificate this
+    # container may not trust, and that must not switch the feature on unasked.
+    oidc_jwks_url: str = Field(default="", validation_alias="QI_OIDC_JWKS_URL")
+    oidc_discovery_url: str = Field(default="", validation_alias="QI_OIDC_DISCOVERY_URL")
 
     # Data directories — fixed container paths, overridable for tests
     state_dir: str = "/data/state"

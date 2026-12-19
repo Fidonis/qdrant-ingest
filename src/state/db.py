@@ -48,7 +48,7 @@ def instant_iso(moment: datetime) -> str:
 _DOCUMENT_COLUMNS = (
     "job_id, collection, source, rel_path, size, mtime_ns, content_sha, text_sha, "
     "params_sha, media_type, chunk_count, status, last_error, last_run_id, indexed_at, "
-    "rights_sha"
+    "rights_sha, extraction"
 )
 
 _RUN_COLUMNS = (
@@ -77,6 +77,7 @@ def _document_from_row(row: sqlite3.Row) -> DocumentRow:
         last_run_id=row["last_run_id"],
         indexed_at=row["indexed_at"],
         rights_sha=row["rights_sha"],
+        extraction=row["extraction"],
     )
 
 
@@ -161,7 +162,7 @@ class StateStore:
         with self._write() as conn:
             conn.execute(
                 f"INSERT OR REPLACE INTO documents ({_DOCUMENT_COLUMNS}) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     doc.job_id,
                     doc.collection,
@@ -179,6 +180,7 @@ class StateStore:
                     doc.last_run_id,
                     doc.indexed_at,
                     doc.rights_sha,
+                    doc.extraction,
                 ),
             )
 
@@ -514,6 +516,31 @@ class StateStore:
             "deleted_runs": runs,
             "deleted_events": events,
             "skipped_running": running,
+        }
+
+    # ── derived rights ───────────────────────────────────────────────────────
+
+    def save_job_rights(self, job_id: str, run_id: str, rights: dict[str, Any]) -> None:
+        with self._write() as conn:
+            conn.execute(
+                "INSERT INTO job_rights (job_id, run_id, derived_at, rights) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(job_id) DO UPDATE SET run_id = excluded.run_id, "
+                "derived_at = excluded.derived_at, rights = excluded.rights",
+                (job_id, run_id, now_iso(), json.dumps(rights, sort_keys=True)),
+            )
+
+    def get_job_rights(self, job_id: str) -> dict[str, Any] | None:
+        row = self._conn().execute(
+            "SELECT job_id, run_id, derived_at, rights FROM job_rights WHERE job_id = ?",
+            (job_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return {
+            "job_id": row["job_id"],
+            "run_id": row["run_id"],
+            "derived_at": row["derived_at"],
+            **json.loads(row["rights"]),
         }
 
     # ── run events ───────────────────────────────────────────────────────────

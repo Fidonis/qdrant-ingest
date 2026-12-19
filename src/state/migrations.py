@@ -92,6 +92,24 @@ _V2: tuple[str, ...] = (
 # before this column existed had unless acl_tags were set (see engine.runner).
 _V3: tuple[str, ...] = ("ALTER TABLE documents ADD COLUMN rights_sha TEXT",)
 
+# V4: the rights a rights provider derived for a job at its last run, as JSON, so a
+# client can show which folder is readable by whom without running anything.
+_V4: tuple[str, ...] = (
+    """
+    CREATE TABLE job_rights (
+      job_id      TEXT PRIMARY KEY,
+      run_id      TEXT NOT NULL,
+      derived_at  TEXT NOT NULL,
+      rights      TEXT NOT NULL
+    )
+    """,
+)
+
+# V5: which extractor produced a document's text (native, tika, docling), for the
+# document listing. NULL for every row written before the column existed and for rows
+# that never reached an extractor (too large, failed extraction).
+_V5: tuple[str, ...] = ("ALTER TABLE documents ADD COLUMN extraction TEXT",)
+
 # V6: curation of what becomes searchable. Kept apart from `documents`, whose rows a
 # full run deletes, so a decision outlives it:
 # - document_quality: why the text of a document looks empty or garbled (cleared
@@ -102,9 +120,6 @@ _V3: tuple[str, ...] = ("ALTER TABLE documents ADD COLUMN rights_sha TEXT",)
 # - change_ledger: the content hash last announced per document, so a run can tell
 #   an added document from an updated one (only kept while change events are on);
 # - change_outbox: change events waiting for delivery, retried from here.
-#
-# The number is above the ones taken on other branches of the same release (4, 5):
-# apply_migrations never goes back for a lower number.
 _V6: tuple[str, ...] = (
     """
     CREATE TABLE document_quality (
@@ -167,6 +182,8 @@ MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = (
     (1, _V1),
     (2, _V2),
     (3, _V3),
+    (4, _V4),
+    (5, _V5),
     (6, _V6),
 )
 

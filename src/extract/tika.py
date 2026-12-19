@@ -1,4 +1,4 @@
-"""Client for Apache Tika's ``PUT /rmeta/text``.
+"""Client for Apache Tika's ``PUT /rmeta/text`` (and ``/rmeta/xml`` for PDFs).
 
 /rmeta/text (not /tika) because the JSON envelope carries what plain text
 cannot: the detected Content-Type (routing key for unknown extensions),
@@ -13,8 +13,13 @@ a 3.x and a 4.x server and the two can be upgraded independently.
 
 The request body is streamed; a large PDF must never be read into the
 ingester's heap.
+
+A PDF is requested as ``/rmeta/xml`` instead: the same parse as XHTML, whose
+page divisions give the page each part of the text comes from. The text read
+from it is the text ``/rmeta/text`` returns (see extract.xhtml).
 """
 
+import logging
 import math
 import time
 import unicodedata
@@ -24,6 +29,10 @@ from pathlib import Path
 from typing import Any
 
 import httpx
+
+from extract.xhtml import strip_with_pages, xhtml_text
+
+log = logging.getLogger("extract.tika")
 
 _RETRY_DELAYS = (0.5, 1.0)  # two retries with backoff on 429 / 5xx / connect errors
 # Upper bound for a server-sent Retry-After, so one busy or recovering server
@@ -67,6 +76,9 @@ class ExtractionResult:
     embedded: list[EmbeddedDocument] = field(default_factory=list)
     # The container's metadata without its text, for the document properties.
     metadata: dict[str, Any] = field(default_factory=dict)
+    # Offset in `text` at which each page starts (page n at index n - 1); None
+    # when the format has no pages or the extractor does not report them.
+    page_starts: list[int] | None = None
 
 
 def _ascii_filename(name: str) -> str:
@@ -107,6 +119,21 @@ def _retry_after(response: httpx.Response) -> float | None:
     return min(seconds, _MAX_RETRY_AFTER)
 
 
+class _XhtmlError(Exception):
+    """Tika's XHTML could not be read."""
+
+
+def _from_xhtml(content: str) -> tuple[str, list[int]]:
+    try:
+        return xhtml_text(content)
+    except Exception as exc:  # noqa: BLE001 - any parser failure means "no pages"
+        raise _XhtmlError(f"{type(exc).__name__}: {exc}") from exc
+
+
+def _embedded_text(content: str, *, xhtml: bool) -> str:
+    return _from_xhtml(content)[0] if xhtml else content
+
+
 class TikaClient:
     """Synchronous Tika client with bounded retries."""
 
@@ -141,7 +168,21 @@ class TikaClient:
         except httpx.HTTPError:
             return False
 
-    def extract(self, path: Path, filename: str | None = None) -> ExtractionResult:
+    def extract(
+        self, path: Path, filename: str | None = None, *, pages: bool = False
+    ) -> ExtractionResult:
+        """Extract one file. ``pages`` asks for page boundaries (PDF only)."""
+        if pages:
+            response = self._put("/rmeta/xml", path, filename)
+            try:
+                return self._parse(response, xhtml=True)
+            except _XhtmlError as exc:
+                # Not worth failing the document over: the text alone is what
+                # every release before page numbers indexed.
+                log.warning("reading pages failed (%s); extracting without them", exc)
+        return self._parse(self._put("/rmeta/text", path, filename))
+
+    def _put(self, endpoint: str, path: Path, filename: str | None) -> httpx.Response:
         name = _ascii_filename(filename or path.name)
         headers = {
             "Accept": "application/json",
@@ -158,7 +199,7 @@ class TikaClient:
         for attempt in range(len(_RETRY_DELAYS) + 1):
             try:
                 with path.open("rb") as body:
-                    response = self._client.put("/rmeta/text", content=body, headers=headers)
+                    response = self._client.put(endpoint, content=body, headers=headers)
             except httpx.HTTPError as exc:
                 last_error = exc
                 if attempt < len(_RETRY_DELAYS):
@@ -200,11 +241,11 @@ class TikaClient:
                     f"tika kept failing with {response.status_code}", terminal=False
                 ) from last_error
 
-            return self._parse(response)
+            return response
 
         raise TikaError(f"tika unreachable: {last_error}", terminal=False)  # pragma: no cover
 
-    def _parse(self, response: httpx.Response) -> ExtractionResult:
+    def _parse(self, response: httpx.Response, *, xhtml: bool = False) -> ExtractionResult:
         try:
             elements = response.json()
         except ValueError as exc:
@@ -217,6 +258,10 @@ class TikaClient:
             raise TikaError("tika returned a malformed envelope", terminal=False)
 
         text = _first_of(container, _CONTENT_KEYS) or ""
+        page_starts: list[int] | None = None
+        if xhtml:
+            text, page_starts = _from_xhtml(text)
+            text, page_starts = strip_with_pages(text, page_starts)
         media_type = _first_str(container, "Content-Type")
         title = _first_str(container, "dc:title")
         pages_raw = _first_str(container, "xmpTPg:NPages")
@@ -241,7 +286,7 @@ class TikaClient:
             embedded.append(
                 EmbeddedDocument(
                     name=embedded_name.lstrip("/"),
-                    text=_first_of(element, _CONTENT_KEYS) or "",
+                    text=_embedded_text(_first_of(element, _CONTENT_KEYS) or "", xhtml=xhtml),
                     media_type=_first_str(element, "Content-Type"),
                 )
             )
@@ -254,4 +299,5 @@ class TikaClient:
             exceptions=exceptions,
             embedded=embedded,
             metadata={k: v for k, v in container.items() if k not in _CONTENT_KEYS},
+            page_starts=page_starts or None,
         )

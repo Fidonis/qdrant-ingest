@@ -52,7 +52,9 @@ Properties:
   with a new dimension and rewrites `_collection_meta`.
 
 `_collection_meta` is never deleted — it lives in its own collection and is
-rewritten idempotently at the end of every successful run. Payload indexes
+rewritten idempotently at the end of every successful run. The rewrite sets
+only the fields the ingester owns (`collection`, `embedding_model`,
+`vector_dimension`); others, such as `data_class`, are kept. Payload indexes
 are recreated inside `ensure_collection` on every call, because deleting a
 collection destroys them.
 
