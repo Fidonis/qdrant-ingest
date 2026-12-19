@@ -156,7 +156,8 @@ jobs:
 | `full_scope` | `job` | `job` or `collection` (full runs only) |
 | `append_probe` | `auto` | `auto`, `state`, or `qdrant` (append runs only) |
 | `schedule` | `{}` | `cron` *or* `every`, plus timezone and jitter |
-| `chunking` | `{}` | `strategy`, `words`, `overlap` |
+| `chunking` | `{}` | `strategy`, `words`, `overlap`, `max_chars` (hard cap per chunk in characters; unset = no cap) |
+| `extraction` | `{}` | `engine` (`tika` or `docling`), `fallback`; see [Extraction](#extraction) |
 | `embedding` | `{}` | `model`, `batch_size`. `model` comes from here or from `defaults.embedding.model`; there is no environment fallback, and an enabled job that resolves to no model is a load error |
 | `safety` | `{}` | `max_delete_ratio`, `empty_source_guard` |
 | `mcp_allow_full` | `false` | may an assistant trigger a full run for this job |
@@ -165,6 +166,26 @@ jobs:
 
 Unknown keys are rejected everywhere, so a typo surfaces as a named error
 instead of a silently ignored setting.
+
+## Extraction
+
+```yaml
+defaults:
+  extraction:
+    engine: docling      # tika (default) | docling
+    fallback: true       # on a docling failure, extract the file with Tika
+```
+
+`docling` needs `QI_DOCLING_URL` ([operations.md](operations.md#docling-optional));
+without it the job is a load error. It applies to documents, spreadsheets,
+presentations, HTML and images. Mail and the formats read directly (markdown,
+text, data, CSV) are unaffected. `extraction` can be set under `defaults:` or
+per job.
+
+Switching a job from `tika` to `docling` (or back) changes the text of every
+document it converts, so its next `upsert` or `full` run re-embeds them. A job
+that sets neither `extraction` nor `chunking.max_chars` keeps the parameter
+hash of earlier releases and is not re-embedded by an upgrade.
 
 ## Access fields
 

@@ -117,3 +117,15 @@ def test_target_connection_is_required() -> None:
     del job["target"]["connection"]
     with pytest.raises(ValidationError, match="connection"):
         JobConfig.model_validate(job)
+
+
+def test_max_chars_is_optional_and_bounded() -> None:
+    assert ChunkingConfig().max_chars is None
+    assert ChunkingConfig(max_chars=2000).max_chars == 2000
+    with pytest.raises(ValidationError):
+        ChunkingConfig(max_chars=50)
+
+
+def test_unknown_extraction_engine_rejected() -> None:
+    with pytest.raises(ValidationError):
+        JobConfig.model_validate(make_job(extraction={"engine": "unstructured"}))

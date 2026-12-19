@@ -27,7 +27,9 @@ from catalog.secrets import explain_missing
 from config import Settings
 
 # Sections of `defaults:` that are mixed under every job (job keys win).
-_DEFAULTS_SECTIONS = frozenset({"embedding", "chunking", "filters", "schedule", "safety"})
+_DEFAULTS_SECTIONS = frozenset(
+    {"embedding", "chunking", "extraction", "filters", "schedule", "safety"}
+)
 
 
 @dataclass(frozen=True)
@@ -175,6 +177,18 @@ def _validate_local_path(job: JobConfig, settings: Settings) -> list[CatalogIssu
                 job.id,
                 "source.path",
                 f"local source paths must live under '{mount}' (got '{job.source.path}')",
+            )
+        ]
+    return []
+
+
+def _validate_extraction(job: JobConfig, settings: Settings) -> list[CatalogIssue]:
+    if job.extraction.engine == "docling" and not settings.docling_url.strip():
+        return [
+            CatalogIssue(
+                job.id,
+                "extraction.engine",
+                "extraction.engine is docling but QI_DOCLING_URL is not set",
             )
         ]
     return []
@@ -396,6 +410,7 @@ def _validate_document(
         result.errors.extend(_validate_schedule(job))
         result.errors.extend(_validate_secrets(job, env, registry_configured))
         result.errors.extend(_validate_local_path(job, settings))
+        result.errors.extend(_validate_extraction(job, settings))
         result.errors.extend(_validate_embedding_model(job))
         result.errors.extend(_validate_connection_ref(job, known_connections))
         result.jobs.append(job)

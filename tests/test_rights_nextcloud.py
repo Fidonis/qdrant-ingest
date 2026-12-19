@@ -283,7 +283,7 @@ def _runner(engine: EngineHarness, tika: TikaClient, cloud: FakeNextcloud) -> Jo
         engine.state,
         lambda _connection: engine.writer,
         tika,
-        embedder_factory=lambda _model: engine.embeddings,
+        embedder_factory=lambda _model, _data_class: engine.embeddings,
         sync_fn=lambda _job, _settings: SyncResult(
             ok=True, returncode=0, stderr_tail="", duration_seconds=0.0
         ),
