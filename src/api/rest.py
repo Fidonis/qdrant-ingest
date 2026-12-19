@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, 
 from starlette.routing import Route
 
 from api.auth import check_bearer
+from api.curation import register_curation_routes
 from api.metrics import Metrics
 from api.models import ChunkPreviewRequest, RunRequest, SandboxRequest, ValidateRequest
 from config import APP_NAME, APP_VERSION, Settings
@@ -75,6 +76,19 @@ def create_app(
     def get_job(job_id: str) -> dict[str, Any]:
         job = _job_or_404(job_id)
         return engine.job_detail(job)
+
+    @v1.get("/jobs/{job_id}/rights")
+    def job_rights(job_id: str) -> dict[str, Any]:
+        job = _job_or_404(job_id)
+        rights = engine.job_rights(job)
+        if rights is None:
+            detail = (
+                f"job '{job_id}' has no rights provider"
+                if job.rights_provider is None
+                else f"job '{job_id}' has not derived its rights yet"
+            )
+            raise HTTPException(status_code=404, detail=detail)
+        return rights
 
     @v1.post("/jobs/{job_id}/run", status_code=202)
     def run_job(job_id: str, body: RunRequest | None = None) -> dict[str, Any]:
@@ -263,6 +277,10 @@ def create_app(
     def list_collections() -> list[dict[str, Any]]:
         return engine.collections()
 
+    @v1.get("/sources")
+    def list_sources() -> list[dict[str, Any]]:
+        return engine.named_sources()
+
     @v1.get("/config")
     def get_config() -> dict[str, Any]:
         return engine.config_info()
@@ -292,6 +310,7 @@ def create_app(
                 status_code=409, detail=f"job '{job_id}' is still in the catalog"
             ) from exc
 
+    register_curation_routes(v1, engine)
     app.include_router(v1)
     if mcp_app is not None:
         # An exact route, not a mount. A Mount matches only paths *below* its

@@ -45,6 +45,7 @@ from chunk.pages import page_ranges
 from config import Settings
 from embed.client import EmbedderProtocol
 from embed.data_class import resolve_data_class
+from engine.options import option_payloads
 from extract import (
     DoclingClient,
     DoclingError,
@@ -53,6 +54,7 @@ from extract import (
     TikaError,
     process_file,
 )
+from extract.tables import apply_table_options
 from sources import ScannedFile, scan_tree
 from state import now_iso
 from store import HybridUnsupportedError, QdrantWriter, point_id, point_vector
@@ -273,6 +275,9 @@ class TuningService:
             )
         except (TikaError, DoclingError) as exc:
             return None, f"failed_extract: {exc}"
+        # The same row chunks a run writes when the job (or the variant) sets
+        # chunking.table.
+        processed = apply_table_options(processed, file.rel_path, sample.chunking)
         if processed.status != "ok":
             return processed, processed.status
         return processed, "ok"
@@ -509,6 +514,7 @@ class TuningService:
         file_name = file.rel_path.rsplit("/", 1)[-1]
         access = sandbox_access(job, file.rel_path, readers)
         pages = page_ranges(processed.text, processed.page_starts or [], chunks)
+        extras = option_payloads(job, processed, len(chunks))
         ingested_at = now_iso()
         points = []
         for index, (chunk, vector) in enumerate(zip(chunks, vectors, strict=True)):
@@ -535,6 +541,7 @@ class TuningService:
             if page is not None:
                 payload["page_start"], payload["page_end"] = page
             payload.update(access)
+            payload.update(extras[index])
             payload.update(job.target.extra_payload)
             points.append(
                 PointStruct(

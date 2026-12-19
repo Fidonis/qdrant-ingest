@@ -44,6 +44,27 @@ The compose file reads two more variables that the service never sees:
 `QI_CONFIG_DIR` (default `./config`) is the host directory mounted at `/config`,
 and `QI_TIKA_HEAP` (default `2g`) sizes the Tika sidecar's Java heap.
 
+### Connection registry
+
+Needed only for `${connect:<account>}` references in `jobs.yaml` (see
+[jobs-yaml.md](jobs-yaml.md#from-a-connection-registry)).
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `QI_CONNECT_URL` | — | base URL of papaia Connect; unset means no registry |
+| `QI_CONNECT_TOKEN_URL` | — | token endpoint of the identity provider (client credentials) |
+| `QI_CONNECT_CLIENT_ID` | `svc-rag-ingest` | the service account the accounts belong to |
+| `QI_CONNECT_CLIENT_SECRET` | — | its client secret |
+| `QI_CONNECT_SERVICE` | `rag` | the service the registry maps that client to |
+| `QI_CONNECT_CA_FILE` | — | CA bundle for the registry and the token endpoint, if not public |
+| `QI_CONNECT_CLIENT_CERT` / `QI_CONNECT_CLIENT_KEY` | — | client certificate when the registry requires mutual TLS |
+| `QI_CONNECT_TIMEOUT` | `15` | seconds per request |
+
+The token must carry the registry's audience (`papaia-connect`); the
+identity provider's client sets that. With `QI_CONNECT_URL` set but the token
+endpoint or secret missing, the service starts without a registry and logs
+why.
+
 ### Throughput and limits
 
 | Variable | Default | Meaning |
@@ -141,6 +162,19 @@ holds all models it uses (`artifacts_path is set … No model weights will be
 downloaded at runtime` in its log). `tests/functional/docling.compose.yml`
 runs it with exactly this configuration.
 
+### Change events
+
+Off unless `QI_EVENTS_TARGET_URL` is set; see [change-events.md](change-events.md).
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `QI_EVENTS_TARGET_URL` | — | receiver address, `/<event type>` is appended |
+| `QI_EVENTS_SECRET` | — | signing secret, base64, at least 32 bytes decoded |
+| `QI_EVENTS_SOURCE` | derived | CloudEvents `source` |
+| `QI_EVENTS_CA_FILE` | — | CA bundle for an `https` receiver with a private CA |
+| `QI_EVENTS_TIMEOUT` | `10` | seconds per delivery attempt |
+| `QI_EVENTS_MAX_AGE` | `259200` | seconds an undeliverable event is retried before it expires |
+
 ### Security
 
 | Variable | Default | Meaning |
@@ -201,7 +235,7 @@ The class is not written into the point payloads.
 | plaintext | `.txt .log .rst .adoc` | direct read | paragraph window |
 | data | `.json .yaml .yml` | direct read, pretty-printed | paragraph window |
 | document | `.pdf .doc .docx .odt .rtf .epub` | Tika `/rmeta/text` | paragraph window |
-| spreadsheet | `.xlsx .xls .ods` / `.csv .tsv` | Tika / direct | row groups with a repeated header |
+| spreadsheet | `.xlsx .xls .ods` / `.csv .tsv` | Tika / direct | row groups with a repeated header; with `chunking.table` one chunk per row, group or sheet ([jobs-yaml.md](jobs-yaml.md#tables)) |
 | presentation | `.pptx .ppt .odp` | Tika | one chunk per slide, deck title prefixed |
 | web | `.html .htm .xml` | Tika | paragraph window |
 | email | `.eml .msg` | Tika | body; attachments with `expand_embedded` |
@@ -254,6 +288,8 @@ a release forces a clean re-embedding on the next run.
 | **Container restart mid-run** | SIGTERM stops cooperatively between documents and marks the run `interrupted`. SIGKILL leaves a `running` row, which is reconciled to `interrupted` at the next startup. At most one document's work is lost, and that document is detected as changed next time |
 | **State volume lost** | `upsert` re-extracts and re-embeds everything (correct, expensive) and deletes nothing (an empty state means nothing vanished). `append` with `append_probe: auto` detects it and rebuilds from the source facet. `full` is unaffected by construction |
 | **Cache volume lost** | rclone re-downloads with fresh modtimes ⇒ stage 1 says "changed" ⇒ stage 2 says "unchanged" ⇒ modtimes are advanced and **nothing is re-embedded** |
+| **Nextcloud rights cannot be read** | the run fails before it writes anything (`rights: Nextcloud answered GET ... with 403`); the points keep the rights of the last successful run |
+| **A Nextcloud group is not mapped** | the folders it may read are readable by nobody; the run warns with the group's name until `group_map` names it |
 | **A stored secret cannot be decrypted** | the jobs that reference it are not valid (`the stored secret 'X' cannot be decrypted`), `/health` is `degraded` and names `secrets.yaml`. Usually `QI_CONNECTIONS_SECRET` changed; store the secret again |
 | **`jobs.yaml` edited badly** | the previous registry keeps serving; errors under `GET /v1/config` and `/health.config_error` |
 | **Job renamed** | its old points become orphans, are detected at reload, listed under `GET /v1/orphans`, and cleaned with `DELETE /v1/orphans/{job_id}?confirm=true` |
@@ -457,7 +493,7 @@ container is never restart-looped by its own healthcheck. Read the body:
   "config_error": "jobs_file: jobs.yaml not found",
   "deps": {"qdrant": true, "embeddings": true, "tika": false},
   "deps_checked_at": "2026-08-14T10:58:23.112000+00:00",
-  "features": ["run_progress", "documents", "validate", "delete_runs", "secret_store"]
+  "features": ["run_progress", "documents", "validate", "delete_runs", "named_sources", "rights_provider", "secret_store"]
 }
 ```
 
@@ -489,11 +525,17 @@ degraded on that basis.
    and `current`; `dry_run` marks a dry run.
 4. `GET /v1/jobs/{id}/documents` — what happened to each file the job tracks:
    `indexed`, `skipped_no_text`, `skipped_too_large`, `skipped_unsupported`,
-   `failed_extract` or `failed_embed`, with the last error, and `extraction`, the
-   extractor that read it (`native`, `tika`, `docling`; `null` for documents
+   `failed_extract`, `failed_embed` or `pending_review`, with the last error,
+   the quality flag (`quality`, see [curation.md](curation.md)) and `extraction`,
+   the extractor that read it (`native`, `tika`, `docling`; `null` for documents
    last indexed by a release before 1.3). `status=` filters,
    `q=` searches the path, `run_id=` lists what one run touched (a file the run
    found unchanged is not touched and is not listed).
-5. `POST /v1/config/validate` with `{"raw": "<catalog text>"}` — whether a
+5. `GET /v1/jobs/{id}/rights` — for a job whose source derives its rights
+   from Nextcloud, which folder the last run made readable by whom, and why
+   not (unmapped groups, unreadable permissions).
+6. `GET /v1/sources` — the named sources of the catalog and which jobs use
+   each of them.
+7. `POST /v1/config/validate` with `{"raw": "<catalog text>"}` — whether a
    candidate catalog would load, with the errors per job and field. Nothing is
    written and the running catalog is not touched.

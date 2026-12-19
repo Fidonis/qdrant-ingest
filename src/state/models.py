@@ -10,6 +10,9 @@ DocumentStatus = Literal[
     "skipped_unsupported",
     "failed_extract",
     "failed_embed",
+    # Extracted, not indexed: the job reviews new documents and this one is not
+    # approved yet (see engine.runner).
+    "pending_review",
 ]
 
 DOCUMENT_STATUSES: tuple[str, ...] = get_args(DocumentStatus)

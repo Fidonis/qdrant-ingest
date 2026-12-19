@@ -5,6 +5,7 @@ adapter contains logic of its own.
 """
 
 import contextlib
+import functools
 import logging
 import os
 import threading
@@ -15,10 +16,16 @@ from pathlib import Path
 from typing import Any
 
 from catalog import LoadResult, load_catalog, load_catalog_bytes
-from catalog.schema import JobConfig, LocalSource
+from catalog.connect import CredentialRegistry
+from catalog.named_sources import NamedSource
+from catalog.schema import JobConfig, LocalSource, WebdavSource
 from catalog.secret_store import SecretStore
+from catalog.secrets import describe_secret_ref
 from config import APP_VERSION, Settings
 from connections.registry import ConnectionRegistry, UnknownConnectionError
+from engine.changes import ChangeRecorder
+from engine.curation import Curation
+from engine.delivery import ChangeDelivery
 from engine.locks import LockingRunner, RunRejectedError
 from engine.runner import FullScope, Mode
 from engine.tuning import TuningService
@@ -40,9 +47,16 @@ FEATURES: tuple[str, ...] = (
     "documents",
     "validate",
     "delete_runs",
+    "named_sources",
+    "rights_provider",
     "document_extraction",
     "page_numbers",
     "hybrid",
+    "quality",
+    "review",
+    "blocks",
+    "tables",
+    "change_events",
 )
 
 DOCUMENT_ORDERS = ("path", "recent")
@@ -75,6 +89,7 @@ class JobEngine:
         dep_probes: Mapping[str, DepProbe] | None = None,
         environ: Mapping[str, str] | None = None,
         secret_store: SecretStore | None = None,
+        credential_registry: CredentialRegistry | None = None,
         metrics_hook: Callable[[RunRow], None] | None = None,
         tuning: TuningService | None = None,
     ) -> None:
@@ -91,10 +106,12 @@ class JobEngine:
         self._dep_probes.setdefault("qdrant", self._probe_qdrant)
         self._environ = environ
         self._secret_store = secret_store
+        self._credential_registry = credential_registry
         self._metrics_hook = metrics_hook
 
         self._config_lock = threading.Lock()
         self._jobs: dict[str, JobConfig] = {}
+        self._sources: dict[str, NamedSource] = {}
         self._last_load: LoadResult | None = None
         self._config_applied = True
         self._paused: set[str] = set()
@@ -182,6 +199,7 @@ class JobEngine:
             self._settings,
             self._environ,
             known_connections=self._registry.names(),
+            registry_configured=self._credential_registry is not None,
         )
         with self._config_lock:
             # Transactional: a catalog with errors never replaces a working
@@ -190,6 +208,7 @@ class JobEngine:
             apply = result.ok or initial or not self._jobs
             if apply:
                 self._jobs = {job.id: job for job in result.jobs}
+                self._sources = dict(result.sources)
                 # A paused job is applied like any other and paused again: leaving it
                 # out would remove it from the scheduler, and resume could not bring it back.
                 self._paused &= set(self._jobs)
@@ -275,7 +294,11 @@ class JobEngine:
         has right now, so the answer is the one a reload of that file would give.
         """
         result = load_catalog_bytes(
-            raw, self._settings, self._environ, known_connections=self._registry.names()
+            raw,
+            self._settings,
+            self._environ,
+            known_connections=self._registry.names(),
+            registry_configured=self._credential_registry is not None,
         )
         return {
             "ok": result.ok,
@@ -308,6 +331,43 @@ class JobEngine:
         if job is None:
             raise UnknownJobError(job_id)
         return job
+
+    def named_sources(self) -> list[dict[str, Any]]:
+        """The named sources of the applied catalog and the jobs that use them.
+
+        A definition holds secret references only, never a value, so it is
+        returned as written: a client can edit and save it unchanged.
+        """
+        with self._config_lock:
+            sources = dict(self._sources)
+            jobs = list(self._jobs.values())
+        out = []
+        for name in sorted(sources):
+            named = sources[name]
+            credentials = {
+                field_name: describe_secret_ref(ref)
+                for field_name, ref in named.source.secret_env_names().items()
+            }
+            out.append(
+                {
+                    "name": name,
+                    "type": named.type,
+                    "definition": named.definition,
+                    "credentials": credentials,
+                    "jobs": sorted(
+                        job.id
+                        for job in jobs
+                        if job.source_ref is not None and job.source_ref.ref == name
+                    ),
+                }
+            )
+        return out
+
+    def job_rights(self, job: JobConfig) -> dict[str, Any] | None:
+        """The rights the job's provider derived at its last run that wrote anything."""
+        if job.rights_provider is None:
+            return None
+        return self._state.get_job_rights(job.id)
 
     def is_paused(self, job_id: str) -> bool:
         return job_id in self._paused
@@ -364,6 +424,21 @@ class JobEngine:
             alias = "pass" if field_name == "password" else field_name
             if source.get(alias) is not None:
                 source[alias] = "***"
+        # Fields added after 1.2 stay out while they hold their default, so a
+        # client that compares or saves the detail sees what it saw before.
+        if isinstance(job.source, WebdavSource):
+            if source.get("rights") is None:
+                source.pop("rights", None)
+            if source.get("path") == "":
+                source.pop("path", None)
+        if job.source_ref is None:
+            config.pop("source_ref", None)
+        else:
+            # Shown the way the catalog says it, so a client that saves the job
+            # keeps the reference instead of turning it into a copy.
+            config["resolved_source"] = source
+            config["source"] = job.source_ref.model_dump(mode="json", exclude_none=True)
+            config.pop("source_ref", None)
         next_run = self.scheduler.next_run_time(job.id)
         return {
             "config": config,
@@ -581,7 +656,7 @@ class JobEngine:
                 job_id, status=status, query=query, run_id=run_id
             ),
             "counts": self._state.count_documents_by_status(job_id),
-            "items": [
+            "items": self._with_quality(job_id, [
                 {
                     "source": row.source,
                     "rel_path": row.rel_path,
@@ -596,7 +671,7 @@ class JobEngine:
                     "extraction": row.extraction,
                 }
                 for row in rows
-            ],
+            ]),
         }
 
     def _writer_for_collection(self, collection: str) -> QdrantWriter | None:
@@ -740,6 +815,55 @@ class JobEngine:
             "features": [
                 *FEATURES,
                 *(["secret_store"] if self._secret_store else []),
+                *(["connect_registry"] if self._credential_registry else []),
                 *(["chunk_preview", "sandbox", "sandbox_readers"] if self.tuning else []),
             ],
         }
+
+    # ── curation ─────────────────────────────────────────────────────────────
+
+    @functools.cached_property
+    def changes(self) -> ChangeRecorder:
+        """Records the removals the block list makes; runs record their own."""
+        return ChangeRecorder(self._settings, self._state)
+
+    @functools.cached_property
+    def curation(self) -> Curation:
+        def removed(job: JobConfig, documents: list[tuple[str, str]]) -> None:
+            for source, _content_sha in documents:
+                self.changes.removed(job, None, source)
+
+        return Curation(
+            self._state,
+            self.get_job,
+            lambda job: self._registry.writer(job.target.connection),
+            on_removed=removed,
+        )
+
+    def start_change_delivery(self) -> ChangeDelivery | None:
+        """Send recorded change events in the background, when they are configured."""
+        target = self.changes.target
+        if target is None:
+            return None
+        delivery = ChangeDelivery(target, self._state)
+        delivery.start(self._shutdown)
+        log.info("change events go to %s", target.base_url)
+        return delivery
+
+    def outbox_status(self) -> dict[str, Any]:
+        """The change events waiting for delivery and the ones that failed."""
+        target = self.changes.target
+        return {
+            "enabled": target is not None,
+            "problem": self.changes.problem,
+            "target": target.base_url if target is not None else None,
+            "source": target.source if target is not None else None,
+            **self._state.change_outbox_status(),
+        }
+
+    def _with_quality(self, job_id: str, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Each document listing entry with its quality flags (None: none)."""
+        found = self._state.quality_of(job_id, [item["source"] for item in items])
+        for item in items:
+            item["quality"] = found.get(item["source"])
+        return items

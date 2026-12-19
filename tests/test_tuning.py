@@ -60,6 +60,22 @@ def test_preview_returns_chunks_and_writes_nothing(api: ApiHarness) -> None:
     assert api.env.state.list_runs(job_id="job-a") == []
 
 
+def test_preview_shows_the_row_chunks_of_a_table_job(api: ApiHarness) -> None:
+    _start(api, chunking={"table": {"unit": "row"}})
+    api.env.write_doc("c/prices.csv", "Article;Name\nA-100;Hex bolt\nA-101;Washer\n")
+    response = api.client.post(
+        "/v1/jobs/job-a/chunk-preview",
+        headers=AUTH,
+        json={"files": ["c/prices.csv"]},
+    )
+    assert response.status_code == 200, response.text
+    entry = response.json()["files"][0]
+    assert [chunk["text"] for chunk in entry["chunks"]] == [
+        "Article: A-100\nName: Hex bolt",
+        "Article: A-101\nName: Washer",
+    ]
+
+
 def test_preview_samples_the_scan_without_a_file_list(api: ApiHarness) -> None:
     _start(api)
     body = api.client.post(

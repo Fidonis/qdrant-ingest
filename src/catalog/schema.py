@@ -8,6 +8,7 @@ silently ignored setting.
 import re
 import unicodedata
 from typing import Annotated, ClassVar, Literal
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 from pydantic import (
     BaseModel,
@@ -44,6 +45,42 @@ class _StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
 
+# A person or group as the consumer compares it: exactly, so stray blanks would
+# silently match nobody.
+AclName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+
+def nextcloud_location(url: str, user: str, path: str) -> tuple[str, str, str]:
+    """Split a Nextcloud WebDAV URL into (server base URL, user id, root folder).
+
+    The root folder is relative to the user's files, decoded, without slashes
+    at either end, and includes the source's own ``path``.
+    """
+    parts = urlsplit(url)
+    marker_files, marker_legacy = "/remote.php/dav/files/", "/remote.php/webdav"
+    if marker_files in parts.path:
+        prefix, rest = parts.path.split(marker_files, 1)
+        dav_user, _, folder = rest.partition("/")
+        dav_user = unquote(dav_user)
+    elif marker_legacy in parts.path:
+        prefix, folder = parts.path.split(marker_legacy, 1)
+        dav_user = user
+    else:
+        raise ValueError(
+            "a Nextcloud rights provider needs a url of the form "
+            "https://<host>/remote.php/dav/files/<user>/<folder>"
+        )
+    if not dav_user:
+        raise ValueError("the Nextcloud user is neither in the url nor in user")
+    base = urlunsplit((parts.scheme, parts.netloc, prefix.rstrip("/"), "", ""))
+    root = "/".join(
+        segment
+        for segment in (unquote(folder).strip("/"), path.strip("/"))
+        if segment
+    )
+    return base, dav_user, unicodedata.normalize("NFC", root)
+
+
 # ── Sources ───────────────────────────────────────────────────────────────────
 
 
@@ -78,6 +115,16 @@ class S3Source(_SourceBase):
     secret_access_key: SecretRef | None = None
 
 
+class NextcloudRightsConfig(_StrictModel):
+    """Derive document rights from Nextcloud at every run (see rights.nextcloud)."""
+
+    provider: Literal["nextcloud"]
+    # Nextcloud group -> identity provider group. A group that grants read
+    # access and is missing here makes its folder readable by nobody.
+    group_map: dict[str, AclName] = Field(default_factory=dict)
+    timeout_seconds: float = Field(default=30.0, gt=0)
+
+
 class WebdavSource(_SourceBase):
     secret_fields: ClassVar[frozenset[str]] = frozenset({"password"})
 
@@ -86,6 +133,18 @@ class WebdavSource(_SourceBase):
     vendor: str = "other"
     user: str = ""
     password: SecretRef | None = Field(default=None, alias="pass")
+    # Folder below the URL, as rclone's remote path; a job that references a
+    # named source appends its own path here.
+    path: str = ""
+    rights: NextcloudRightsConfig | None = None
+
+    @model_validator(mode="after")
+    def _rights_need_nextcloud(self) -> "WebdavSource":
+        if self.rights is not None:
+            if self.vendor != "nextcloud":
+                raise ValueError("rights.provider nextcloud needs vendor: nextcloud")
+            nextcloud_location(self.url, self.user, self.path)
+        return self
 
 
 class SftpSource(_SourceBase):
@@ -170,6 +229,25 @@ SourceConfig = Annotated[
 ]
 
 
+class SourceRefConfig(_StrictModel):
+    """A job's reference to a named source (see catalog.named_sources)."""
+
+    ref: Slug
+    # Below the named source's own path, prefix or bucket folder.
+    path: str = ""
+    # Defaults to the job id: the label names the job's cache directory, so it
+    # is never shared.
+    label: Slug | None = None
+
+    @field_validator("path")
+    @classmethod
+    def _plain_relative(cls, value: str) -> str:
+        path = value.strip("/")
+        if path and any(part in ("", ".", "..") for part in path.split("/")):
+            raise ValueError("path must be a plain relative path without '.' or '..'")
+        return path
+
+
 # ── Job sections ──────────────────────────────────────────────────────────────
 
 
@@ -180,9 +258,6 @@ class FiltersConfig(_StrictModel):
     max_file_bytes: int | None = Field(default=None, ge=1)
 
 
-# A person or group as the consumer compares it: exactly, so stray blanks would
-# silently match nobody.
-AclName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
 
 class AclRule(_StrictModel):
@@ -307,10 +382,34 @@ class ScheduleConfig(_StrictModel):
         return self.cron is None and self.every is None
 
 
+class TableConfig(_StrictModel):
+    """Row-aware chunking of CSV, TSV and spreadsheet files (see chunk.table).
+
+    Absent, tables are chunked as before: fixed row groups under the first line.
+    """
+
+    # auto: the first row among the top rows that reads like column labels;
+    # first_row: always the first row; none: the table has no header.
+    header: Literal["auto", "first_row", "none"] = "auto"
+    # row: one chunk per data row; group: one per value of `group_by`;
+    # sheet: one per sheet, split at chunking.words with the header repeated.
+    unit: Literal["row", "group", "sheet"] = "row"
+    group_by: str | None = Field(default=None, min_length=1)
+
+    @model_validator(mode="after")
+    def _group_needs_key(self) -> "TableConfig":
+        if self.unit == "group" and self.group_by is None:
+            raise ValueError("table.unit 'group' needs table.group_by, the key column")
+        if self.unit != "group" and self.group_by is not None:
+            raise ValueError("table.group_by applies to table.unit 'group' only")
+        return self
+
+
 class ChunkingConfig(_StrictModel):
     strategy: Literal["auto", "markdown", "paragraph", "sheet_rows", "slide"] = "auto"
     words: int = Field(default=400, ge=1)
     overlap: int = Field(default=50, ge=0)
+    table: TableConfig | None = None
     # Hard upper bound per chunk in characters. A word count alone does not bound
     # the tokens: a table row without spaces counts as one word and can exceed the
     # context of the embedding model. None keeps the chunks exactly as before.
@@ -339,6 +438,13 @@ class EmbeddingConfig(_StrictModel):
     batch_size: int | None = Field(default=None, ge=1)
 
 
+# Payload fields written for table chunks when chunking.table is set, and for
+# documents when document_metadata names them. Only then may extra_payload not use
+# the names, so a catalog written before they existed keeps loading.
+TABLE_PAYLOAD_KEYS = frozenset({"table_sheet", "table_row", "table_group"})
+METADATA_PAYLOAD_KEYS: dict[str, str] = {"date": "document_date", "author": "document_author"}
+
+
 class SafetyConfig(_StrictModel):
     max_delete_ratio: float = Field(default=0.25, ge=0.0, le=1.0)
     empty_source_guard: bool = True
@@ -362,6 +468,56 @@ class JobConfig(_StrictModel):
     mcp_allow_full: bool = False
     expand_embedded: bool = False
     source_template: str = "{scheme}://{label}/{rel_path}"
+    # Document properties written as filterable payload fields: `date` becomes
+    # document_date, `author` document_author (the sender of a mail).
+    document_metadata: list[Literal["date", "author"]] = Field(default_factory=list)
+    # off: index what is extracted. new: a document that was never indexed waits
+    # for approval. flagged: only such a document with a quality flag waits.
+    review: Literal["off", "new", "flagged"] = "off"
+    # Set by the loader when ``source`` was a reference to a named source;
+    # ``source`` then holds the resolved definition.
+    source_ref: SourceRefConfig | None = None
+
+    @field_validator("document_metadata")
+    @classmethod
+    def _unique_metadata(cls, value: list[str]) -> list[str]:
+        if len(set(value)) != len(value):
+            raise ValueError("document_metadata names a field twice")
+        return value
+
+    @model_validator(mode="after")
+    def _optional_fields_free(self) -> "JobConfig":
+        taken = set(self.target.extra_payload)
+        clashes = {METADATA_PAYLOAD_KEYS[name] for name in self.document_metadata} & taken
+        if self.chunking.table is not None:
+            clashes |= TABLE_PAYLOAD_KEYS & taken
+        if clashes:
+            raise ValueError(
+                "extra_payload may not set fields this job writes itself: "
+                + ", ".join(sorted(clashes))
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _rights_provider_rules(self) -> "JobConfig":
+        if self.rights_provider is None:
+            return self
+        if self.target.acl_rules:
+            raise ValueError(
+                "acl_rules and a rights provider exclude each other; the provider "
+                "derives the rules per folder"
+            )
+        if self.mode == "append":
+            raise ValueError(
+                "a rights provider needs mode upsert or full: append never updates "
+                "the rights of indexed documents"
+            )
+        return self
+
+    @property
+    def rights_provider(self) -> NextcloudRightsConfig | None:
+        """The source's rights provider, when it has one."""
+        return getattr(self.source, "rights", None)
 
     @field_validator("source_template")
     @classmethod
