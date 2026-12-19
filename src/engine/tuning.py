@@ -36,6 +36,7 @@ from catalog.schema import ChunkingConfig, JobConfig, LocalSource
 from chunk.pages import page_ranges
 from config import Settings
 from embed.client import EmbedderProtocol
+from embed.data_class import resolve_data_class
 from extract import ProcessedFile, TikaClient, TikaError, process_file
 from sources import ScannedFile, scan_tree
 from state import now_iso
@@ -111,7 +112,7 @@ class TuningService:
         self,
         settings: Settings,
         tika: TikaClient,
-        embedder_factory: Callable[[str], EmbedderProtocol],
+        embedder_factory: Callable[[str, str], EmbedderProtocol],
         writer_for: Callable[[str], QdrantWriter],
         connection_names: Callable[[], set[str]],
         *,
@@ -292,7 +293,7 @@ class TuningService:
         created = self._view(copy.deepcopy(meta))
         thread = threading.Thread(
             target=self._build,
-            args=(writer, chosen, collection, meta),
+            args=(writer, chosen, collection, meta, resolve_data_class(target_meta or None)),
             name=f"sandbox-{sandbox_id}",
             daemon=True,
         )
@@ -302,14 +303,19 @@ class TuningService:
         return created
 
     def _build(
-        self, writer: QdrantWriter, sample: _Sample, collection: str, meta: dict[str, Any]
+        self,
+        writer: QdrantWriter,
+        sample: _Sample,
+        collection: str,
+        meta: dict[str, Any],
+        data_class: str,
     ) -> None:
         record: dict[str, Any] = meta[SANDBOX_FIELD]
         job = sample.job
         try:
             assert job.embedding.model is not None  # guaranteed by the loader
             model = job.embedding.model
-            embedder = self._embedder_factory(model)
+            embedder = self._embedder_factory(model, data_class)
             vector_dim = embedder.probe_dimension()
             meta.update({"embedding_model": model, "vector_dimension": vector_dim})
             writer.write_meta_record(collection, meta)

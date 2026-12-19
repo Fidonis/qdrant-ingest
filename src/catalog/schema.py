@@ -311,12 +311,26 @@ class ChunkingConfig(_StrictModel):
     strategy: Literal["auto", "markdown", "paragraph", "sheet_rows", "slide"] = "auto"
     words: int = Field(default=400, ge=1)
     overlap: int = Field(default=50, ge=0)
+    # Hard upper bound per chunk in characters. A word count alone does not bound
+    # the tokens: a table row without spaces counts as one word and can exceed the
+    # context of the embedding model. None keeps the chunks exactly as before.
+    max_chars: int | None = Field(default=None, ge=200)
 
     @model_validator(mode="after")
     def _overlap_below_words(self) -> "ChunkingConfig":
         if self.overlap >= self.words:
             raise ValueError("chunking.overlap must be smaller than chunking.words")
         return self
+
+
+class ExtractionConfig(_StrictModel):
+    # tika: every binary format goes through Tika (the default, as before).
+    # docling: documents, spreadsheets, presentations, HTML and images go through
+    # docling-serve, which keeps headings and tables as markdown; mail and the
+    # formats read natively stay as they are.
+    engine: Literal["tika", "docling"] = "tika"
+    # On a docling failure, extract the same file with Tika instead of failing it.
+    fallback: bool = True
 
 
 class EmbeddingConfig(_StrictModel):
@@ -342,6 +356,7 @@ class JobConfig(_StrictModel):
     append_probe: Literal["auto", "state", "qdrant"] = "auto"
     schedule: ScheduleConfig = Field(default_factory=ScheduleConfig)
     chunking: ChunkingConfig = Field(default_factory=ChunkingConfig)
+    extraction: ExtractionConfig = Field(default_factory=ExtractionConfig)
     embedding: EmbeddingConfig = Field(default_factory=EmbeddingConfig)
     safety: SafetyConfig = Field(default_factory=SafetyConfig)
     mcp_allow_full: bool = False

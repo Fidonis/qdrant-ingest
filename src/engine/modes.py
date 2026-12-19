@@ -57,8 +57,15 @@ def job_params_sha(job: JobConfig, settings: Settings) -> str:
         str(settings.min_chars_per_page),
         str(job.expand_embedded),
     )
-    # Appended only when set, so the hash of a dense-only job stays what it was
-    # and an upgrade does not re-embed every document.
+    # Appended only when set, so the hash of a job that uses none of them stays
+    # what it was and an upgrade does not re-embed every document.
+    if job.chunking.max_chars is not None:
+        parts += (f"max_chars={job.chunking.max_chars}",)
+    if job.extraction.engine != "tika":
+        parts += (
+            f"extraction={job.extraction.engine}",
+            f"docling_ocr={settings.docling_ocr_languages}",
+        )
     if job.target.hybrid:
         parts += (f"sparse={SPARSE_MODEL}",)
     return sha256_bytes("|".join(parts).encode("utf-8"))

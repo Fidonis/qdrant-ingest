@@ -232,3 +232,29 @@ def test_checksum_and_config_error(tmp_path: Path) -> None:
     missing = load_catalog(tmp_path / "nope.yaml", Settings())
     assert missing.config_error is not None
     assert "not found" in missing.config_error
+
+
+def test_docling_extraction_needs_the_docling_url(tmp_path: Path) -> None:
+    path = write_catalog(tmp_path, make_job(extraction={"engine": "docling"}))
+    result = load_catalog(path, Settings())
+    assert not result.ok
+    assert result.errors[0].field == "extraction.engine"
+    assert "QI_DOCLING_URL" in result.errors[0].message
+
+
+def test_extraction_is_a_defaults_section(tmp_path: Path) -> None:
+    path = write_catalog(
+        tmp_path,
+        make_job(id="a"),
+        make_job(id="b", target={"collection": "col-b"}, extraction={"engine": "tika"}),
+        defaults={
+            "embedding": {"model": "test-model"},
+            "extraction": {"engine": "docling", "fallback": False},
+        },
+    )
+    result = load_catalog(path, Settings(docling_url="http://docling:5001"))
+    assert result.ok, result.errors
+    jobs = {job.id: job for job in result.jobs}
+    assert jobs["a"].extraction.engine == "docling"
+    assert jobs["a"].extraction.fallback is False
+    assert jobs["b"].extraction.engine == "tika"

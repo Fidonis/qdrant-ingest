@@ -8,10 +8,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
-from catalog.schema import ChunkingConfig
+from catalog.schema import ChunkingConfig, ExtractionConfig
 from chunk import chunk_markdown, chunk_paragraphs, chunk_slides, chunk_spreadsheet_text
+from chunk.cap import cap_chunks
 from chunk.markdown import extract_markdown_title
+from chunk.structured import chunk_structured_markdown
 from config import Settings
+from extract.docling import DoclingClient, DoclingError
 from extract.native import native_media_type, read_data_file, read_text_file
 from extract.tika import EmbeddedDocument, TikaClient
 
@@ -75,6 +78,14 @@ _NATIVE_CLASSES: frozenset[FormatClass] = frozenset(
     {"markdown", "plaintext", "data", "spreadsheet_text"}
 )
 
+# What docling-serve converts better than Tika: layout, headings and tables.
+# Mail stays with Tika, which also returns the attachments (expand_embedded);
+# XML stays with Tika, since docling reads only a few XML dialects.
+_DOCLING_CLASSES: frozenset[FormatClass] = frozenset(
+    {"document", "spreadsheet_tika", "presentation", "web", "image"}
+)
+_DOCLING_EXCLUDED_SUFFIXES = frozenset({".xml"})
+
 Extractor = Literal["native", "tika", "docling"]
 
 _MEDIA_TYPE_CLASSES: tuple[tuple[str, FormatClass], ...] = (
@@ -126,8 +137,10 @@ class ProcessedFile:
     title: str = ""
     format_class: FormatClass = "unknown"
     embedded: list[EmbeddedDocument] = field(default_factory=list)
-    # Which extractor produced `text`.
+    # Which extractor produced `text`, and anything the run log should show
+    # (a docling failure that fell back to Tika).
     extraction: Extractor = "native"
+    notes: list[str] = field(default_factory=list)
     # Offset in `text` at which each page starts, for paged formats (PDF); the
     # runner turns it into page_start / page_end per chunk.
     page_starts: list[int] | None = None
@@ -148,8 +161,14 @@ def _chunk_for(
     title: str,
     chunking: ChunkingConfig,
     settings: Settings,
+    extraction: Extractor = "tika",
 ) -> list[str]:
     strategy = chunking.strategy
+    if strategy == "auto" and extraction == "docling":
+        # docling-serve returns markdown for every format it converts. Its tables
+        # must keep one row per line and their header, which the word window of
+        # the markdown chunker would flatten.
+        return chunk_structured_markdown(text, chunking.words, chunking.overlap)
     if strategy == "auto":
         if format_class == "markdown":
             strategy = "markdown"
@@ -169,20 +188,40 @@ def _chunk_for(
     return chunk_paragraphs(text, chunking.words, chunking.overlap)
 
 
+def _use_docling(
+    format_class: FormatClass,
+    rel_path: str,
+    extraction: ExtractionConfig | None,
+    docling: DoclingClient | None,
+) -> bool:
+    return (
+        extraction is not None
+        and extraction.engine == "docling"
+        and docling is not None
+        and format_class in _DOCLING_CLASSES
+        and Path(rel_path).suffix.lower() not in _DOCLING_EXCLUDED_SUFFIXES
+    )
+
+
 def process_file(
     path: Path,
     rel_path: str,
     chunking: ChunkingConfig,
     settings: Settings,
     tika: TikaClient,
+    *,
+    extraction: ExtractionConfig | None = None,
+    docling: DoclingClient | None = None,
 ) -> ProcessedFile:
     """Extract and chunk one file. TikaError propagates to the caller, which
-    records the document as failed_extract."""
+    records the document as failed_extract; so does DoclingError when the job
+    turned the fallback to Tika off."""
     format_class = classify(rel_path)
     extractor: Extractor = "native"
+    notes: list[str] = []
 
     if format_class == "archive":
-        return ProcessedFile(status="unsupported", format_class=format_class)
+        return ProcessedFile(status="unsupported", format_class=format_class, notes=notes)
 
     media_type: str | None = None
     title: str | None = None
@@ -192,7 +231,7 @@ def process_file(
 
     if format_class == "unknown":
         if not settings.tika_sniff_unknown:
-            return ProcessedFile(status="unsupported", format_class=format_class)
+            return ProcessedFile(status="unsupported", format_class=format_class, notes=notes)
         result = tika.extract(path, rel_path.rsplit("/", 1)[-1])
         sniffed = class_for_media_type(result.media_type)
         if sniffed in {"unknown", "archive"}:
@@ -215,14 +254,26 @@ def process_file(
         )
         media_type = native_media_type(path.suffix)
     else:
-        result = tika.extract(path, rel_path.rsplit("/", 1)[-1], pages=_is_paged(rel_path))
+        filename = rel_path.rsplit("/", 1)[-1]
+        result = None
+        if _use_docling(format_class, rel_path, extraction, docling):
+            assert docling is not None and extraction is not None
+            try:
+                result = docling.convert(path, filename)
+                extractor = "docling"
+            except DoclingError as exc:
+                if not extraction.fallback:
+                    raise
+                notes.append(f"docling failed, extracted with tika instead: {exc}")
+        if result is None:
+            result = tika.extract(path, filename, pages=_is_paged(rel_path))
+            extractor = "tika"
         text = result.text
         media_type = result.media_type
         title = result.title
         pages = result.pages
         page_starts = result.page_starts
         embedded = result.embedded
-        extractor = "tika"
 
     resolved_title = title or extract_markdown_title(text) or Path(rel_path).stem
 
@@ -233,13 +284,15 @@ def process_file(
             title=resolved_title,
             format_class=format_class,
             extraction=extractor,
+            notes=notes,
             embedded=embedded,
         )
 
     # Scanned-PDF heuristic: hardly any text per page means the content is
     # pixels, not glyphs. Only OCR (the -full Tika image) could change that.
     if (
-        format_class == "document"
+        extractor == "tika"
+        and format_class == "document"
         and media_type is not None
         and "pdf" in media_type.lower()
         and len(text) / max(1, pages or 1) < settings.min_chars_per_page
@@ -251,9 +304,13 @@ def process_file(
             title=resolved_title,
             format_class=format_class,
             extraction=extractor,
+            notes=notes,
         )
 
-    chunks = _chunk_for(format_class, text, resolved_title, chunking, settings)
+    chunks = cap_chunks(
+        _chunk_for(format_class, text, resolved_title, chunking, settings, extractor),
+        chunking.max_chars,
+    )
     if not chunks:
         return ProcessedFile(
             status="no_text",
@@ -262,6 +319,7 @@ def process_file(
             title=resolved_title,
             format_class=format_class,
             extraction=extractor,
+            notes=notes,
             embedded=embedded,
         )
 
@@ -273,6 +331,7 @@ def process_file(
         title=resolved_title,
         format_class=format_class,
         extraction=extractor,
+        notes=notes,
         embedded=embedded,
         page_starts=page_starts,
     )

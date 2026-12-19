@@ -119,7 +119,7 @@ def engine(tmp_path: Path, fake_tika: FakeTika) -> Iterator[EngineHarness]:
         state,
         lambda _connection: writer,
         tika_client,
-        embedder_factory=lambda _model: embeddings,
+        embedder_factory=lambda _model, _data_class: embeddings,
         sync_fn=lambda _job, _settings: SyncResult(
             ok=True, returncode=0, stderr_tail="", duration_seconds=0.0
         ),
@@ -209,7 +209,7 @@ def api(engine: EngineHarness, tmp_path: Path) -> Iterator[ApiHarness]:
         tuning=TuningService(
             settings,
             engine.tika_client,
-            lambda _model: engine.embeddings,
+            lambda _model, _data_class: engine.embeddings,
             registry.writer,
             registry.names,
         ),

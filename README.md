@@ -100,7 +100,11 @@ applied at query time; Qdrant 1.15.3 or later); see
 A single `_collection_meta` point per collection records the embedding model
 and vector dimension for query-time vectorisation. Its id is
 `uuid5(9e3a5c2f-8b7d-4f1e-a6b3-2d8c9e4f1a02, <collection>)` — the one
-constant that must match the consuming side bit for bit.
+constant that must match the consuming side bit for bit. The record may also
+carry a `data_class` set by the side that manages the collection; the ingester
+sends it as `x-papaia-data-class` on every embedding request and keeps it
+when it rewrites the record (see
+[Data class on embedding requests](docs/operations.md#data-class-on-embedding-requests)).
 
 ## Layout
 
