@@ -96,7 +96,7 @@ def _runner(
         engine.state,
         lambda _connection: engine.writer,
         tika,
-        embedder_factory=lambda _model: engine.embeddings,
+        embedder_factory=lambda _model, _data_class: engine.embeddings,
         sync_fn=sync,
         progress_interval=0.0,
     )

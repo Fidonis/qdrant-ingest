@@ -7,6 +7,7 @@ run in autocommit (``isolation_level=None``); transaction boundaries are
 always explicit.
 """
 
+import json
 import sqlite3
 import threading
 from collections.abc import Iterator
@@ -47,7 +48,7 @@ def instant_iso(moment: datetime) -> str:
 _DOCUMENT_COLUMNS = (
     "job_id, collection, source, rel_path, size, mtime_ns, content_sha, text_sha, "
     "params_sha, media_type, chunk_count, status, last_error, last_run_id, indexed_at, "
-    "rights_sha"
+    "rights_sha, extraction"
 )
 
 _RUN_COLUMNS = (
@@ -76,6 +77,7 @@ def _document_from_row(row: sqlite3.Row) -> DocumentRow:
         last_run_id=row["last_run_id"],
         indexed_at=row["indexed_at"],
         rights_sha=row["rights_sha"],
+        extraction=row["extraction"],
     )
 
 
@@ -160,7 +162,7 @@ class StateStore:
         with self._write() as conn:
             conn.execute(
                 f"INSERT OR REPLACE INTO documents ({_DOCUMENT_COLUMNS}) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     doc.job_id,
                     doc.collection,
@@ -178,6 +180,7 @@ class StateStore:
                     doc.last_run_id,
                     doc.indexed_at,
                     doc.rights_sha,
+                    doc.extraction,
                 ),
             )
 
@@ -186,15 +189,28 @@ class StateStore:
             conn.execute(
                 "DELETE FROM documents WHERE job_id = ? AND source = ?", (job_id, source)
             )
+            conn.execute(
+                "DELETE FROM document_quality WHERE job_id = ? AND source = ?", (job_id, source)
+            )
+            # A document that vanished and comes back is new: it is reviewed again.
+            conn.execute(
+                "DELETE FROM document_approvals WHERE job_id = ? AND source = ?",
+                (job_id, source),
+            )
 
     def delete_documents_for_job(self, job_id: str) -> int:
         with self._write() as conn:
             cursor = conn.execute("DELETE FROM documents WHERE job_id = ?", (job_id,))
+            conn.execute("DELETE FROM document_quality WHERE job_id = ?", (job_id,))
             return cursor.rowcount
 
     def delete_documents_for_collection(self, collection: str) -> int:
         with self._write() as conn:
             cursor = conn.execute("DELETE FROM documents WHERE collection = ?", (collection,))
+            conn.execute(
+                "DELETE FROM document_quality WHERE NOT EXISTS (SELECT 1 FROM documents d "
+                "WHERE d.job_id = document_quality.job_id AND d.source = document_quality.source)"
+            )
             return cursor.rowcount
 
     def list_documents(self, job_id: str) -> list[DocumentRow]:
@@ -502,6 +518,31 @@ class StateStore:
             "skipped_running": running,
         }
 
+    # ── derived rights ───────────────────────────────────────────────────────
+
+    def save_job_rights(self, job_id: str, run_id: str, rights: dict[str, Any]) -> None:
+        with self._write() as conn:
+            conn.execute(
+                "INSERT INTO job_rights (job_id, run_id, derived_at, rights) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(job_id) DO UPDATE SET run_id = excluded.run_id, "
+                "derived_at = excluded.derived_at, rights = excluded.rights",
+                (job_id, run_id, now_iso(), json.dumps(rights, sort_keys=True)),
+            )
+
+    def get_job_rights(self, job_id: str) -> dict[str, Any] | None:
+        row = self._conn().execute(
+            "SELECT job_id, run_id, derived_at, rights FROM job_rights WHERE job_id = ?",
+            (job_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return {
+            "job_id": row["job_id"],
+            "run_id": row["run_id"],
+            "derived_at": row["derived_at"],
+            **json.loads(row["rights"]),
+        }
+
     # ── run events ───────────────────────────────────────────────────────────
 
     def add_event(
@@ -532,3 +573,284 @@ class StateStore:
             )
             for row in rows
         ]
+
+    # ── curation: quality flags, approvals, blocks ───────────────────────────
+
+    def set_quality(
+        self, job_id: str, source: str, flags: list[str], detail: str | None, run_id: str
+    ) -> None:
+        """Record why a document's text looks wrong; no flags clears the record."""
+        with self._write() as conn:
+            if not flags:
+                conn.execute(
+                    "DELETE FROM document_quality WHERE job_id = ? AND source = ?",
+                    (job_id, source),
+                )
+                return
+            conn.execute(
+                "INSERT OR REPLACE INTO document_quality "
+                "(job_id, source, flags, detail, run_id, flagged_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (job_id, source, ",".join(flags), detail, run_id, now_iso()),
+            )
+
+    def quality_of(self, job_id: str, sources: list[str]) -> dict[str, dict[str, Any]]:
+        """The quality record of each of ``sources`` that has one."""
+        found: dict[str, dict[str, Any]] = {}
+        for start in range(0, len(sources), 500):
+            batch = sources[start : start + 500]
+            marks = ", ".join("?" for _ in batch)
+            rows = self._conn().execute(
+                "SELECT source, flags, detail, flagged_at FROM document_quality "
+                f"WHERE job_id = ? AND source IN ({marks})",
+                [job_id, *batch],
+            ).fetchall()
+            for row in rows:
+                found[row["source"]] = {
+                    "flags": row["flags"].split(","),
+                    "detail": row["detail"],
+                    "flagged_at": row["flagged_at"],
+                }
+        return found
+
+    def list_quality(
+        self, job_id: str, limit: int, offset: int
+    ) -> tuple[int, list[dict[str, Any]]]:
+        """(total, one page) of a job's flagged documents, by path."""
+        total = self._conn().execute(
+            "SELECT COUNT(*) FROM document_quality WHERE job_id = ?", (job_id,)
+        ).fetchone()[0]
+        rows = self._conn().execute(
+            "SELECT q.source, q.flags, q.detail, q.flagged_at, q.run_id, d.rel_path, d.status "
+            "FROM document_quality q LEFT JOIN documents d "
+            "ON d.job_id = q.job_id AND d.source = q.source WHERE q.job_id = ? "
+            "ORDER BY d.rel_path COLLATE NOCASE, q.source LIMIT ? OFFSET ?",
+            (job_id, limit, offset),
+        ).fetchall()
+        return int(total), [
+            {
+                "source": row["source"],
+                "rel_path": row["rel_path"],
+                "status": row["status"],
+                "flags": row["flags"].split(","),
+                "detail": row["detail"],
+                "flagged_at": row["flagged_at"],
+                "run_id": row["run_id"],
+            }
+            for row in rows
+        ]
+
+    def approve_documents(self, job_id: str, sources: list[str], by: str | None) -> int:
+        with self._write() as conn:
+            for source in sources:
+                conn.execute(
+                    "INSERT OR REPLACE INTO document_approvals "
+                    "(job_id, source, approved_by, approved_at) VALUES (?, ?, ?, ?)",
+                    (job_id, source, by, now_iso()),
+                )
+        return len(sources)
+
+    def approve_indexed(self, job_id: str) -> int:
+        """Approve every document of a job that is indexed and has no decision yet.
+
+        Run when a job reviews new documents: what was searchable before review was
+        switched on stays searchable, also through a full run that forgets the state.
+        """
+        with self._write() as conn:
+            cursor = conn.execute(
+                "INSERT OR IGNORE INTO document_approvals "
+                "(job_id, source, approved_by, approved_at) "
+                "SELECT job_id, source, NULL, ? FROM documents "
+                "WHERE job_id = ? AND status = 'indexed'",
+                (now_iso(), job_id),
+            )
+            return cursor.rowcount
+
+    def is_approved(self, job_id: str, source: str) -> bool:
+        row = self._conn().execute(
+            "SELECT 1 FROM document_approvals WHERE job_id = ? AND source = ?", (job_id, source)
+        ).fetchone()
+        return row is not None
+
+    def block_document(
+        self, job_id: str, source: str, reason: str | None, by: str | None
+    ) -> None:
+        """Put a document on the block list and forget it, its embedded documents too."""
+        prefix = source + "!"
+        with self._write() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO document_blocks "
+                "(job_id, source, reason, blocked_by, blocked_at) VALUES (?, ?, ?, ?, ?)",
+                (job_id, source, reason, by, now_iso()),
+            )
+            for table in ("documents", "document_quality", "document_approvals"):
+                conn.execute(
+                    f"DELETE FROM {table} WHERE job_id = ? "
+                    "AND (source = ? OR substr(source, 1, ?) = ?)",
+                    (job_id, source, len(prefix), prefix),
+                )
+
+    def unblock_document(self, job_id: str, source: str) -> bool:
+        with self._write() as conn:
+            cursor = conn.execute(
+                "DELETE FROM document_blocks WHERE job_id = ? AND source = ?", (job_id, source)
+            )
+            return cursor.rowcount > 0
+
+    def sources_with_status(self, job_id: str, status: str) -> set[str]:
+        rows = self._conn().execute(
+            "SELECT source FROM documents WHERE job_id = ? AND status = ?", (job_id, status)
+        ).fetchall()
+        return {row["source"] for row in rows}
+
+    def is_blocked(self, job_id: str, source: str) -> bool:
+        row = self._conn().execute(
+            "SELECT 1 FROM document_blocks WHERE job_id = ? AND source = ?", (job_id, source)
+        ).fetchone()
+        return row is not None
+
+    def blocked_sources(self, job_id: str) -> set[str]:
+        rows = self._conn().execute(
+            "SELECT source FROM document_blocks WHERE job_id = ?", (job_id,)
+        ).fetchall()
+        return {row["source"] for row in rows}
+
+    def list_blocks(self, job_id: str) -> list[dict[str, Any]]:
+        rows = self._conn().execute(
+            "SELECT source, reason, blocked_by, blocked_at FROM document_blocks "
+            "WHERE job_id = ? ORDER BY source",
+            (job_id,),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    # ── change events: ledger and outbox ─────────────────────────────────────
+
+    def seed_change_ledger(self, job_id: str) -> int:
+        """Take the job's indexed documents into the ledger, the ones it lacks.
+
+        Run at the start of every run while change events are on: a document that
+        was indexed before they were switched on is then known, so its next change
+        is announced as an update, not as an addition.
+        """
+        with self._write() as conn:
+            cursor = conn.execute(
+                "INSERT OR IGNORE INTO change_ledger (job_id, source, collection, content_sha) "
+                "SELECT job_id, source, collection, content_sha FROM documents "
+                "WHERE job_id = ? AND status = 'indexed'",
+                (job_id,),
+            )
+            return cursor.rowcount
+
+    def ledger_hash(self, job_id: str, source: str) -> str | None:
+        row = self._conn().execute(
+            "SELECT content_sha FROM change_ledger WHERE job_id = ? AND source = ?",
+            (job_id, source),
+        ).fetchone()
+        return str(row["content_sha"]) if row else None
+
+    def ledger_sources(self, job_id: str) -> dict[str, str]:
+        rows = self._conn().execute(
+            "SELECT source, content_sha FROM change_ledger WHERE job_id = ?", (job_id,)
+        ).fetchall()
+        return {row["source"]: row["content_sha"] for row in rows}
+
+    def record_change(
+        self,
+        event: dict[str, Any],
+        ledger: tuple[str, str, str, str | None],
+        now: float,
+    ) -> None:
+        """One change event into the outbox and the ledger moved along, together.
+
+        ``ledger`` is (job_id, source, collection, content_sha); a None hash removes
+        the document from the ledger.
+        """
+        job_id, source, collection, content_sha = ledger
+        with self._write() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO change_outbox (event_id, job_id, run_id, type, body, "
+                "created_at, attempts, next_attempt_at, state) "
+                "VALUES (?, ?, ?, ?, ?, ?, 0, ?, 'pending')",
+                (
+                    event["id"],
+                    job_id,
+                    event["data"].get("run_id"),
+                    event["type"],
+                    json.dumps(event, separators=(",", ":"), sort_keys=True),
+                    now,
+                    now,
+                ),
+            )
+            if content_sha is None:
+                conn.execute(
+                    "DELETE FROM change_ledger WHERE job_id = ? AND source = ?", (job_id, source)
+                )
+            else:
+                conn.execute(
+                    "INSERT OR REPLACE INTO change_ledger "
+                    "(job_id, source, collection, content_sha) VALUES (?, ?, ?, ?)",
+                    (job_id, source, collection, content_sha),
+                )
+
+    def due_changes(self, now: float, limit: int) -> list[dict[str, Any]]:
+        rows = self._conn().execute(
+            "SELECT event_id, type, body, created_at, attempts FROM change_outbox "
+            "WHERE state = 'pending' AND next_attempt_at <= ? "
+            "ORDER BY created_at, event_id LIMIT ?",
+            (now, limit),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def change_delivered(self, event_id: str) -> None:
+        with self._write() as conn:
+            conn.execute("DELETE FROM change_outbox WHERE event_id = ?", (event_id,))
+
+    def change_attempted(
+        self,
+        event_id: str,
+        *,
+        state: str,
+        next_attempt_at: float,
+        status: int | None,
+        error: str | None,
+    ) -> None:
+        with self._write() as conn:
+            conn.execute(
+                "UPDATE change_outbox SET attempts = attempts + 1, state = ?, "
+                "next_attempt_at = ?, last_status = ?, last_error = ? WHERE event_id = ?",
+                (state, next_attempt_at, status, error, event_id),
+            )
+
+    def prune_changes(self, before: float) -> int:
+        """Drop refused and expired events created before ``before``."""
+        with self._write() as conn:
+            cursor = conn.execute(
+                "DELETE FROM change_outbox WHERE state != 'pending' AND created_at < ?",
+                (before,),
+            )
+            return cursor.rowcount
+
+    def change_outbox_status(self, recent: int = 20) -> dict[str, Any]:
+        counts = {
+            row["state"]: int(row["n"])
+            for row in self._conn().execute(
+                "SELECT state, COUNT(*) AS n FROM change_outbox GROUP BY state"
+            ).fetchall()
+        }
+        oldest = self._conn().execute(
+            "SELECT MIN(created_at) FROM change_outbox WHERE state = 'pending'"
+        ).fetchone()[0]
+        failures = self._conn().execute(
+            "SELECT event_id, job_id, type, state, attempts, last_status, last_error "
+            "FROM change_outbox WHERE state != 'pending' OR attempts > 0 "
+            "ORDER BY next_attempt_at DESC LIMIT ?",
+            (recent,),
+        ).fetchall()
+        return {
+            "pending": counts.get("pending", 0),
+            "refused": counts.get("refused", 0),
+            "expired": counts.get("expired", 0),
+            "oldest_pending_at": (
+                datetime.fromtimestamp(oldest, tz=UTC).isoformat() if oldest else None
+            ),
+            "recent_failures": [dict(row) for row in failures],
+        }

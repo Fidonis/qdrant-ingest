@@ -1,0 +1,16 @@
+{
+  "text": [
+    {
+      "tk:content": "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\nErste Seite Absatz eins mit Artikelnummer AB-4711.\n\nZweiter Absatz auf Seite eins.\n\n\n\nSeite zwei beginnt hier. Umlaute: Größe über Ärger.\n\n\n\nDritte Seite mit Schluss.\n\n\n",
+      "Content-Type": "application/pdf",
+      "xmpTPg:NPages": "3"
+    }
+  ],
+  "xml": [
+    {
+      "tk:content": "<html xmlns=\"http://www.w3.org/1999/xhtml\">\n<head>\n<meta name=\"tk:content-type-parser-override\" content=\"application/pdf\" />\n<meta name=\"access-permission:can-print-faithful\" content=\"true\" />\n<meta name=\"access-permission:can-print\" content=\"true\" />\n<meta name=\"pdf:incremental-update-count\" content=\"0\" />\n<meta name=\"tk:version-count\" content=\"0\" />\n<meta name=\"pdf:has-xfa\" content=\"false\" />\n<meta name=\"xmpTPg:NPages\" content=\"3\" />\n<meta name=\"pdf:has-marked-content\" content=\"false\" />\n<meta name=\"dc:format\" content=\"application/pdf; version=1.4\" />\n<meta name=\"tk:parsed-by\" content=\"org.apache.tika.parser.DefaultParser\" />\n<meta name=\"tk:parsed-by\" content=\"org.apache.tika.parser.pdf.PDFParser\" />\n<meta name=\"access-permission:assemble-document\" content=\"true\" />\n<meta name=\"access-permission:modify-annotations\" content=\"true\" />\n<meta name=\"pdf:has-collection\" content=\"false\" />\n<meta name=\"access-permission:extract-for-accessibility\" content=\"true\" />\n<meta name=\"pdf:eof-offsets\" content=\"1300\" />\n<meta name=\"access-permission:fill-in-form\" content=\"true\" />\n<meta name=\"tk:content-type-magic-detected\" content=\"application/pdf\" />\n<meta name=\"pdf:pdf-version\" content=\"1.4\" />\n<meta name=\"access-permission:can-modify\" content=\"true\" />\n<meta name=\"pdf:encrypted\" content=\"false\" />\n<meta name=\"Content-Length\" content=\"1300\" />\n<meta name=\"access-permission:extract-content\" content=\"true\" />\n<meta name=\"Content-Type\" content=\"application/pdf\" />\n<meta name=\"pdf:has-xmp\" content=\"false\" />\n<title></title>\n</head>\n<body><div class=\"page\"><p />\n<p>Erste Seite Absatz eins mit Artikelnummer AB-4711.\n</p>\n<p>Zweiter Absatz auf Seite eins.</p>\n<p />\n</div>\n<div class=\"page\"><p />\n<p>Seite zwei beginnt hier. Umlaute: Größe über Ärger.</p>\n<p />\n</div>\n<div class=\"page\"><p />\n<p>Dritte Seite mit Schluss.</p>\n<p />\n</div>\n</body></html>",
+      "Content-Type": "application/pdf",
+      "xmpTPg:NPages": "3"
+    }
+  ]
+}
