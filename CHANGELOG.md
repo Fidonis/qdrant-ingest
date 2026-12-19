@@ -12,13 +12,38 @@ based on merged pull requests; this file mirrors the published releases.
 
 <!-- Updated automatically by release-drafter as PRs are merged to `main`. -->
 
+## [1.2.0] - 2026-12-20
+
+A feature release. The state database moves to schema version 3; a 1.1 build
+refuses a database written by 1.2. Jobs without the new options keep their
+parameter hash, so the upgrade embeds nothing again. The first upsert run of a
+job with `acl_tags` writes its rights hash with one payload-only update per
+document.
+
 ### Added
+- Per-document rights: `target.acl_users` and `target.acl_groups` name the
+  persons and groups allowed to read a job's documents, job-wide, and
+  `target.acl_rules` per folder (the longest matching prefix wins). The fields
+  are written into every point and keyword-indexed. An upsert run compares a
+  rights hash per document and rewrites only the access fields in place,
+  without re-embedding; this also reaches documents indexed before and the
+  last good version of a document that can no longer be indexed.
+- Optional extraction through docling-serve per job
+  (`extraction: {engine: docling, fallback: true}`, settings `QI_DOCLING_*`),
+  with Tika as the fallback. Converted markdown is chunked at headings and
+  blocks; a long table becomes groups of whole rows that repeat the header.
+  Every point carries `extraction` (`native`, `tika` or `docling`).
+- `chunking.max_chars` caps every chunk in characters. A chunk the embedding
+  endpoint rejects as too long is halved and embedded again (at most six
+  times); only a document whose pieces never fit becomes `failed_embed`, and
+  the run goes on.
 - Every embedding request carries the header `x-papaia-data-class` with the
   data class of the target collection, read from the `data_class` field of
   its `_collection_meta` record: missing means `internal`, an unknown value
   means `professional_secret`. A run logs its class at `INFO`. Rewriting the
   meta record after a run keeps fields the ingester does not own, so a class
-  set by the managing side survives. The point payload is unchanged.
+  set by the managing side survives. The class is not written into the
+  points.
 
 ### Security
 - The image builds rclone 1.76.1 from its pinned source with Go 1.27.5 and
@@ -307,7 +332,8 @@ First release.
 - Signed multi-arch images published to GHCR on release, and MCP registry
   publication under `de.fidonis/qdrant-ingest`
 
-[Unreleased]: https://github.com/Fidonis/qdrant-ingest/compare/v1.1.2...main
+[Unreleased]: https://github.com/Fidonis/qdrant-ingest/compare/v1.2.0...main
+[1.2.0]: https://github.com/Fidonis/qdrant-ingest/compare/v1.1.3...v1.2.0
 [1.1.2]: https://github.com/Fidonis/qdrant-ingest/compare/v1.1.1...v1.1.2
 [1.1.1]: https://github.com/Fidonis/qdrant-ingest/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/Fidonis/qdrant-ingest/compare/v1.0.1...v1.1.0
