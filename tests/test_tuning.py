@@ -173,7 +173,9 @@ def test_a_ttl_out_of_range_is_refused(api: ApiHarness) -> None:
 
 def test_health_announces_preview_and_sandbox(api: ApiHarness) -> None:
     features = api.client.get("/health").json()["features"]
-    assert {"chunk_preview", "sandbox", "hybrid", "page_numbers"} <= set(features)
+    assert {"chunk_preview", "sandbox", "sandbox_readers", "hybrid", "page_numbers"} <= set(
+        features
+    )
 
 
 def test_a_hybrid_sandbox_needs_the_bm25_model(api: ApiHarness) -> None:

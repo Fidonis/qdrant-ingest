@@ -407,7 +407,8 @@ with `422`, as is an unknown field. This lets a measurement search the sandbox
 under its own identity on a search side that filters by `acl_users` and
 `acl_groups`, also for a job with a rights provider. The sandbox lives at most
 `ttl_seconds` and holds only the sample, so the readers should be the person
-running the measurement.
+running the measurement. `GET /health` lists the feature `sandbox_readers`
+when the build accepts `readers` (an older build refuses the field with `422`).
 
 Its `_collection_meta` record carries the target collection's `data_class` and
 a `sandbox` record:

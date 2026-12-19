@@ -740,6 +740,6 @@ class JobEngine:
             "features": [
                 *FEATURES,
                 *(["secret_store"] if self._secret_store else []),
-                *(["chunk_preview", "sandbox"] if self.tuning else []),
+                *(["chunk_preview", "sandbox", "sandbox_readers"] if self.tuning else []),
             ],
         }
