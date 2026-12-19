@@ -3,6 +3,7 @@
 import os
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
@@ -336,6 +337,69 @@ def test_a_secret_that_appears_makes_a_waiting_job_valid_without_a_restart(
             time.sleep(0.05)
         assert [job.id for job in job_engine.jobs()] == ["dav-job"]
         assert job_engine.config_info()["valid"] is True
+    finally:
+        job_engine.shutdown()
+
+
+def test_a_secret_written_during_startup_is_not_missed(
+    engine: EngineHarness, tmp_path: Path
+) -> None:
+    """The poll compares against the files as they were before the startup load.
+
+    A secret written while the engine starts, before the poll thread first runs, must
+    still count as a change; a baseline taken by the thread itself would swallow it.
+    """
+    catalog_dir = tmp_path / "catalog"
+    catalog_dir.mkdir()
+    jobs_path = catalog_dir / "jobs.yaml"
+    jobs_path.write_text(
+        yaml.safe_dump(
+            {
+                "version": 1,
+                "defaults": {"embedding": {"model": "test-model"}},
+                "jobs": [_dav_job()],
+            }
+        ),
+        encoding="utf-8",
+    )
+    secrets_path = catalog_dir / "secrets.yaml"
+    settings = engine.settings.model_copy(
+        update={
+            "jobs_file": str(jobs_path),
+            "secrets_file": str(secrets_path),
+            "connections_secret": KEY,
+            "jobs_reload_interval": 1,
+        }
+    )
+    registry = FakeConnectionRegistry(settings, engine.writer)
+    registry.reload(initial=True)
+    store = SecretStore(secrets_path, KEY)
+    job_engine = JobEngine(
+        settings,
+        engine.state,
+        registry,
+        LockingRunner(engine.runner, engine.state, lock_timeout=5.0),
+        environ=LayeredEnviron({}, store),
+        secret_store=store,
+        metrics_hook=Metrics().record_run,
+    )
+    load = job_engine.reload_config
+
+    def load_then_write(*args: Any, **kwargs: Any) -> Any:
+        result = load(*args, **kwargs)
+        if kwargs.get("initial"):
+            write_secrets(catalog_dir, {"QI_SECRET_DAV": "davpass"})
+        return result
+
+    job_engine.reload_config = load_then_write  # type: ignore[method-assign]
+    try:
+        job_engine.startup(fire_startup_runs=False)
+        assert job_engine.jobs() == []  # loaded before the secret existed
+
+        deadline = time.monotonic() + 10
+        while not job_engine.jobs() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert [job.id for job in job_engine.jobs()] == ["dav-job"]
     finally:
         job_engine.shutdown()
 
