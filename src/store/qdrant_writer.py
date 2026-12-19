@@ -15,17 +15,22 @@ from collections.abc import Iterable, Mapping, Sequence
 from qdrant_client import QdrantClient
 from qdrant_client.models import (
     Distance,
+    Document,
     FieldCondition,
     Filter,
     FilterSelector,
     MatchAny,
     MatchValue,
+    Modifier,
     PointStruct,
+    SparseVectorParams,
     VectorParams,
+    VectorStruct,
 )
 
+from embed.sparse import MIN_QDRANT_VERSION, SPARSE_MODEL, SPARSE_VECTOR_NAME, supports_bm25
 from store.indexes import ensure_payload_indexes
-from store.meta import make_meta_point, meta_point_id
+from store.meta import META_VECTOR, make_meta_point, meta_point_id
 
 
 class DimensionMismatchError(RuntimeError):
@@ -34,6 +39,35 @@ class DimensionMismatchError(RuntimeError):
 
 class ModelMismatchError(RuntimeError):
     """The collection's meta record names a different embedding model."""
+
+
+class HybridMismatchError(RuntimeError):
+    """The collection has (or lacks) the sparse vector the job asks for."""
+
+
+class HybridUnsupportedError(RuntimeError):
+    """The Qdrant server cannot compute BM25 vectors itself."""
+
+
+def point_vector(dense: list[float], text: str, *, hybrid: bool) -> VectorStruct:
+    """The vector of one chunk's point.
+
+    Dense-only: the plain list, exactly as before. Hybrid: the dense vector
+    under the unnamed default name ("") and, next to it, the chunk text for
+    Qdrant's built-in BM25 model, which computes the sparse vector on the
+    server (see embed.sparse).
+    """
+    if not hybrid:
+        return dense
+    return {"": dense, SPARSE_VECTOR_NAME: Document(text=text, model=SPARSE_MODEL)}
+
+
+def _sparse_config(hybrid: bool) -> dict[str, SparseVectorParams] | None:
+    # Qdrant weighs every term by its inverse document frequency itself, so the
+    # points carry only the term-frequency part (see embed.sparse).
+    if not hybrid:
+        return None
+    return {SPARSE_VECTOR_NAME: SparseVectorParams(modifier=Modifier.IDF)}
 
 
 def _job_filter(job_id: str) -> FieldCondition:
@@ -78,6 +112,36 @@ class QdrantWriter:
         assert isinstance(vectors, VectorParams)  # unnamed default vector only
         return int(vectors.size)
 
+    def has_sparse_vector(self, collection: str) -> bool:
+        """True when the collection was created for hybrid retrieval."""
+        sparse = self._client.get_collection(collection).config.params.sparse_vectors
+        return sparse is not None and SPARSE_VECTOR_NAME in sparse
+
+    def check_hybrid_support(self) -> None:
+        """Refuse a hybrid collection on a Qdrant without the built-in BM25 model."""
+        version = str(self._client.info().version)
+        if not supports_bm25(version):
+            minimum = ".".join(str(part) for part in MIN_QDRANT_VERSION)
+            raise HybridUnsupportedError(
+                f"target.hybrid needs Qdrant {minimum} or later, which computes the "
+                f"'{SPARSE_MODEL}' sparse vectors on the server; this Qdrant is {version}"
+            )
+
+    def _create(self, collection: str, vector_dim: int, hybrid: bool) -> None:
+        # A dense-only collection is created exactly as before: no sparse key at all.
+        sparse = _sparse_config(hybrid)
+        if sparse is None:
+            self._client.create_collection(
+                collection_name=collection,
+                vectors_config=VectorParams(size=vector_dim, distance=Distance.COSINE),
+            )
+        else:
+            self._client.create_collection(
+                collection_name=collection,
+                vectors_config=VectorParams(size=vector_dim, distance=Distance.COSINE),
+                sparse_vectors_config=sparse,
+            )
+
     def _ensure_meta_collection(self) -> None:
         if self._meta_collection not in self.collection_names():
             self._client.create_collection(
@@ -86,16 +150,15 @@ class QdrantWriter:
             )
 
     def ensure_collection(
-        self, collection: str, vector_dim: int, embedding_model: str
+        self, collection: str, vector_dim: int, embedding_model: str, *, hybrid: bool = False
     ) -> None:
         """Create or verify the target collection, meta record, and indexes."""
+        if hybrid:
+            self.check_hybrid_support()
         self._ensure_meta_collection()
 
         if collection not in self.collection_names():
-            self._client.create_collection(
-                collection_name=collection,
-                vectors_config=VectorParams(size=vector_dim, distance=Distance.COSINE),
-            )
+            self._create(collection, vector_dim, hybrid)
         else:
             existing_dim = self.collection_dimension(collection)
             if existing_dim != vector_dim:
@@ -113,30 +176,58 @@ class QdrantWriter:
                         f"collection '{collection}' is recorded with embedding model "
                         f"'{recorded_model}', refusing to write with '{embedding_model}'"
                     )
+            # Qdrant cannot add a sparse vector to an existing collection (nor drop
+            # one), so a change of target.hybrid needs the collection rebuilt.
+            if self.has_sparse_vector(collection) != hybrid:
+                state = "without" if hybrid else "with"
+                raise HybridMismatchError(
+                    f"collection '{collection}' exists {state} the sparse vector "
+                    f"'{SPARSE_VECTOR_NAME}', but the job sets target.hybrid: "
+                    f"{'true' if hybrid else 'false'}; a full run with full_scope: "
+                    "collection rebuilds it that way"
+                )
 
         ensure_payload_indexes(self._client, collection)
 
-    def recreate_collection(self, collection: str, vector_dim: int) -> None:
-        """full_scope=collection: the one supported way to change dimensions."""
+    def recreate_collection(
+        self, collection: str, vector_dim: int, *, hybrid: bool = False
+    ) -> None:
+        """full_scope=collection: the one supported way to change dimensions
+        (and to turn hybrid retrieval on or off)."""
+        if hybrid:
+            self.check_hybrid_support()
         if collection in self.collection_names():
             self._client.delete_collection(collection_name=collection)
-        self._client.create_collection(
-            collection_name=collection,
-            vectors_config=VectorParams(size=vector_dim, distance=Distance.COSINE),
-        )
+        self._create(collection, vector_dim, hybrid)
         ensure_payload_indexes(self._client, collection)
 
     # ── meta record ──────────────────────────────────────────────────────────
 
     def upsert_meta(self, collection: str, embedding_model: str, vector_dim: int) -> None:
+        """Write the embedding contract fields of the meta record.
+
+        Fields the ingester does not own, such as ``data_class`` set by the
+        side that manages the collection, are carried over unchanged.
+        """
         self._ensure_meta_collection()
+        point = make_meta_point(collection, embedding_model, vector_dim)
+        existing = self.read_meta(collection)
+        if existing:
+            point.payload = {**existing, **(point.payload or {})}
         self._client.upsert(
             collection_name=self._meta_collection,
-            points=[make_meta_point(collection, embedding_model, vector_dim)],
+            points=[point],
             wait=True,
         )
 
     def read_meta(self, collection: str) -> dict[str, object] | None:
+        """The meta record of ``collection``; None while there is none.
+
+        Read-only: a fresh Qdrant without the meta collection yields None
+        instead of creating it, so a dry run leaves nothing behind.
+        """
+        if self._meta_collection not in self.collection_names():
+            return None
         records = self._client.retrieve(
             collection_name=self._meta_collection,
             ids=[meta_point_id(collection)],
@@ -146,6 +237,66 @@ class QdrantWriter:
             return None
         payload = records[0].payload
         return dict(payload) if payload else None
+
+    def read_meta_if_present(self, collection: str) -> dict[str, object] | None:
+        """Like read_meta, but None (and nothing created) on a Qdrant without
+        the meta collection."""
+        if self._meta_collection not in self.collection_names():
+            return None
+        return self.read_meta(collection)
+
+    def write_meta_record(self, collection: str, payload: Mapping[str, object]) -> None:
+        """Write the meta record of ``collection`` with exactly ``payload``.
+
+        For collections the ingester manages outside a job run (the tuning
+        sandboxes), whose record carries fields of their own.
+        """
+        self._ensure_meta_collection()
+        self._client.upsert(
+            collection_name=self._meta_collection,
+            points=[
+                PointStruct(
+                    id=meta_point_id(collection),
+                    vector=META_VECTOR,
+                    payload={**payload, "collection": collection},
+                )
+            ],
+            wait=True,
+        )
+
+    def delete_meta_record(self, collection: str) -> None:
+        if self._meta_collection not in self.collection_names():
+            return
+        self._client.delete(
+            collection_name=self._meta_collection,
+            points_selector=FilterSelector(
+                filter=Filter(
+                    must=[FieldCondition(key="collection", match=MatchValue(value=collection))]
+                )
+            ),
+            wait=True,
+        )
+
+    def meta_records(self) -> list[dict[str, object]]:
+        """Every meta record of this Qdrant (one per collection, so few)."""
+        if self._meta_collection not in self.collection_names():
+            return []
+        records: list[dict[str, object]] = []
+        offset = None
+        while True:
+            page, offset = self._client.scroll(
+                collection_name=self._meta_collection,
+                limit=256,
+                offset=offset,
+                with_payload=True,
+            )
+            records.extend(dict(point.payload or {}) for point in page)
+            if offset is None:
+                return records
+
+    def delete_collection(self, collection: str) -> None:
+        if collection in self.collection_names():
+            self._client.delete_collection(collection_name=collection)
 
     # ── writes and deletes ───────────────────────────────────────────────────
 

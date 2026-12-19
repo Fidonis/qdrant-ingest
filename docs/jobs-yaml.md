@@ -102,12 +102,13 @@ jobs:
 | `description` | `""` | free text |
 | `source` | — | see below |
 | `filters` | `{}` | `include` / `exclude` globs, `max_file_bytes` |
-| `target` | — | `collection`, `connection` (**required** — a name from `connections.yaml`), `acl_tags`, `acl_users`, `acl_groups`, `acl_rules`, `extra_payload`; see [Access fields](#access-fields) |
+| `target` | — | `collection`, `connection` (**required** — a name from `connections.yaml`), `acl_tags`, `acl_users`, `acl_groups`, `acl_rules`, `extra_payload`, `hybrid`; see [Access fields](#access-fields) and [Hybrid retrieval](#hybrid-retrieval) |
 | `mode` | — | `full`, `append`, or `upsert`, see [modes.md](modes.md) |
 | `full_scope` | `job` | `job` or `collection` (full runs only) |
 | `append_probe` | `auto` | `auto`, `state`, or `qdrant` (append runs only) |
 | `schedule` | `{}` | `cron` *or* `every`, plus timezone and jitter |
-| `chunking` | `{}` | `strategy`, `words`, `overlap` |
+| `chunking` | `{}` | `strategy`, `words`, `overlap`, `max_chars` (hard cap per chunk in characters; unset = no cap) |
+| `extraction` | `{}` | `engine` (`tika` or `docling`), `fallback`; see [Extraction](#extraction) |
 | `embedding` | `{}` | `model`, `batch_size`. `model` comes from here or from `defaults.embedding.model`; there is no environment fallback, and an enabled job that resolves to no model is a load error |
 | `safety` | `{}` | `max_delete_ratio`, `empty_source_guard` |
 | `mcp_allow_full` | `false` | may an assistant trigger a full run for this job |
@@ -116,6 +117,26 @@ jobs:
 
 Unknown keys are rejected everywhere, so a typo surfaces as a named error
 instead of a silently ignored setting.
+
+## Extraction
+
+```yaml
+defaults:
+  extraction:
+    engine: docling      # tika (default) | docling
+    fallback: true       # on a docling failure, extract the file with Tika
+```
+
+`docling` needs `QI_DOCLING_URL` ([operations.md](operations.md#docling-optional));
+without it the job is a load error. It applies to documents, spreadsheets,
+presentations, HTML and images. Mail and the formats read directly (markdown,
+text, data, CSV) are unaffected. `extraction` can be set under `defaults:` or
+per job.
+
+Switching a job from `tika` to `docling` (or back) changes the text of every
+document it converts, so its next `upsert` or `full` run re-embeds them. A job
+that sets neither `extraction` nor `chunking.max_chars` keeps the parameter
+hash of earlier releases and is not re-embedded by an upgrade.
 
 ## Access fields
 
@@ -178,6 +199,40 @@ once in `upsert` or `full` mode to apply it to the rest.
 Releases up to 1.1 kept no record of the access fields they wrote. If
 `acl_tags` were removed from a job before the upgrade, documents indexed until
 then still carry them; one `full` run drops them.
+
+## Hybrid retrieval
+
+```yaml
+target:
+  collection: parts-catalog
+  connection: primary
+  hybrid: true
+```
+
+Dense vectors find what a text is about and miss exact terms such as article
+numbers, names and codes. With `hybrid: true` every chunk gets a second,
+sparse vector `text-sparse` next to the dense one, with one entry per term, so
+a search side can fuse both (for example by reciprocal rank fusion).
+
+- The collection is created with `text-sparse` declared and Qdrant's IDF
+  modifier. The sparse vector itself is computed by Qdrant: every chunk is
+  sent as a `Document` for Qdrant's built-in `qdrant/bm25` model with its
+  default options, and a search side builds its queries the same way, so
+  documents and queries are tokenised by the same implementation. This needs
+  Qdrant 1.15.3 or later; on an older server a hybrid job fails before it
+  writes anything, naming the version it found.
+- Hybrid is a property of the collection: every enabled job serving it must
+  set the same value, and Qdrant cannot add or drop the sparse vector of an
+  existing collection. Turning it on (or off) for a collection that exists
+  fails the run with a message, until one `full` run with
+  `full_scope: collection` rebuilds the collection.
+- A job without `hybrid` (or with `false`) writes exactly as before: no sparse
+  vector, the same parameter hash, nothing re-embedded. Setting it changes the
+  parameter hash, so every document of the job is embedded again.
+- `GET /v1/collections` reports `hybrid` per collection; a search side reads
+  it from the collection configuration (`config.params.sparse_vectors`).
+- Payload numbering: `chunk_index` counts from 0, `page_start` and `page_end`
+  from 1, both inclusive.
 
 ## Source types
 

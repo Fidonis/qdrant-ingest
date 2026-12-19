@@ -81,6 +81,66 @@ configuration (the tesseract engine under `engines`, named in
 count towards the extraction parameters, so changing them re-extracts
 documents either way.
 
+#### Docling (optional)
+
+A job with `extraction.engine: docling` (see [jobs-yaml.md](jobs-yaml.md#extraction))
+sends documents, spreadsheets, presentations, HTML and images to a
+[docling-serve](https://github.com/docling-project/docling-serve) instance
+instead of Tika. docling-serve recognises the layout: reading order, heading
+levels and tables come back as markdown. A chunker for converted markdown then
+splits it at headings and blocks; a long table is cut into groups of whole
+rows, each repeating the table header. Only the conversion of docling-serve is used; its own chunker would
+load a tokenizer from the network and is never called.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `QI_DOCLING_URL` | — | base URL of docling-serve, e.g. `http://docling:5001`; unset = no job may use docling |
+| `QI_DOCLING_API_KEY` | — | sent as `X-Api-Key` when docling-serve sets `DOCLING_SERVE_API_KEY` |
+| `QI_DOCLING_TIMEOUT` | `900` | seconds one document may take, submit to result |
+| `QI_DOCLING_POLL_WAIT` | `5` | seconds each status poll waits on the server |
+| `QI_DOCLING_OCR_LANGUAGES` | `de,en` | OCR languages as BCP-47 tags, comma-separated |
+
+The conversion runs over the asynchronous endpoints of docling-serve, so a
+long PDF on a CPU-only host is not cut off by the server's synchronous wait.
+Pictures are replaced by a placeholder and never sent to a model. Mail stays
+with Tika, which also returns the attachments; markdown, text and data files
+are read directly as before. Tested against docling-serve 1.40.0.
+
+OCR uses the engine docling-serve picks by default (RapidOCR in the CPU image,
+which handles one language and takes the first of `QI_DOCLING_OCR_LANGUAGES`).
+It reads German umlauts and ß correctly. The image ships no German model for
+Tesseract.
+
+After every run that used docling, the ingester asks docling-serve to drop
+results older than `QI_DOCLING_TIMEOUT` + 60 s: the result of a task it gave
+up on would otherwise stay in the server's memory. Below `DEBUG`, request URLs
+are kept out of the log, because a task id is all it takes to fetch a result.
+
+**Running docling-serve.** docling-serve authorises with one static key and
+does not tie a result to the caller who submitted it, so it belongs on a
+network only the ingester can reach, with no published port and no route out.
+Its defaults are made for a shared, interactive service; for this use, set:
+
+| Variable | Value | Why |
+|---|---|---|
+| `DOCLING_SERVE_API_KEY` | generated per installation | the key the ingester sends |
+| `DOCLING_SERVE_ENABLE_UI` | `false` | no browser UI |
+| `DOCLING_SERVE_ENABLE_CALLBACKS` | `false` | defaults to `true`; would let a caller make the server send requests to any address |
+| `DOCLING_SERVE_ENABLE_REMOTE_SERVICES` | `false` | no calls to external model APIs |
+| `DOCLING_SERVE_ALLOW_EXTERNAL_PLUGINS` | `false` | no plugins beyond the image |
+| `DOCLING_SERVE_SINGLE_USE_RESULTS` | `true` | a result is removed once fetched |
+| `DOCLING_SERVE_RESULT_REMOVAL_DELAY` | `30` | seconds until a fetched result is removed (default 300) |
+| `DOCLING_SERVE_MAX_DOCUMENT_TIMEOUT` | `900` | matches `QI_DOCLING_TIMEOUT` (default seven days) |
+| `DOCLING_SERVE_MAX_FILE_SIZE`, `DOCLING_SERVE_MAX_NUM_PAGES` | e.g. `104857600`, `1000` | unlimited by default |
+| `DOCLING_SERVE_ENG_LOC_NUM_WORKERS`, `UVICORN_WORKERS` | `1` | bounded CPU; asynchronous tasks need a single uvicorn worker |
+| `DOCLING_SERVE_SCRATCH_PATH` | a tmpfs mount | uploads never touch a disk or a backup |
+
+Give the container memory, CPU and process limits, so a large PDF cannot
+starve the embedding model on the same host. The CPU image is about 8 GB and
+holds all models it uses (`artifacts_path is set … No model weights will be
+downloaded at runtime` in its log). `tests/functional/docling.compose.yml`
+runs it with exactly this configuration.
+
 ### Security
 
 | Variable | Default | Meaning |
@@ -92,10 +152,46 @@ documents either way.
 | `QI_OIDC_AUDIENCE` | `mcp-qdrant-ingest` | expected `aud` claim |
 | `QI_OIDC_OPERATOR_ROLE` | `qdrant-ingest-operator` | required realm role |
 | `QI_OIDC_JWKS_CACHE_TTL` | `3600` | discovery and JWKS cache TTL |
+| `QI_OIDC_JWKS_URL` | — | internal address of the signing keys (for example `https://keycloak:8443/realms/papaia/protocol/openid-connect/certs`); set, the keys are fetched from there and no discovery document is read. An unprefixed `OIDC_JWKS_URL` is ignored |
+| `QI_OIDC_DISCOVERY_URL` | — | internal address of the discovery document, used to find the keys when `QI_OIDC_JWKS_URL` is not set |
+
+Without either internal address the discovery document and the keys are
+fetched through `OIDC_ISSUER`, as before. With one of them the container needs
+no route to the public issuer URL. The `iss` claim is still checked against
+`OIDC_ISSUER` exactly, never against the issuer an internal discovery document
+names, since the tokens carry the public one. An internal address with a
+certificate of a private authority needs that authority in the container's
+trust store (`SSL_CERT_FILE`).
 
 Do not publish the control plane on a public hostname. It is a mutation API
 authenticated by a static token; its threat model is "another container on
 this bridge", not the open internet.
+
+#### Data class on embedding requests
+
+Every embedding request of a run, the dimension probe included, carries the
+header `x-papaia-data-class` with the data class of the target collection. A
+gateway in front of the embeddings endpoint can use it to refuse a model that
+is not cleared for that data. The scale, in ascending order:
+
+`public` < `internal` < `partner_contact` < `personal` < `employee` <
+`confidential` < `special` < `professional_secret`
+
+The class is read once per run from the field `data_class` of the
+collection's `_collection_meta` record. The side that manages the collection
+writes it; the ingester only reads it and keeps it when it rewrites the
+record after a run. There is no job setting and no environment variable for
+it.
+
+| Record | Class sent |
+|---|---|
+| no record, or no `data_class` field | `internal` |
+| one of the eight values above | that value |
+| anything else (unknown name, other case, empty, not a string) | `professional_secret`, and a warning event on the run |
+
+The class of every run is logged at `INFO`:
+`[job-a] run <id> embeds for collection 'col-a' with data class 'internal'`.
+The class is not written into the point payloads.
 
 ## Format coverage
 
@@ -112,6 +208,27 @@ this bridge", not the open internet.
 | image | `.png .jpg .jpeg .tiff` | Tika OCR (`-full` only) | paragraph window |
 | archive | `.zip .tar .7z` | not ingested | — |
 
+A PDF is requested from Tika as `/rmeta/xml` instead of `/rmeta/text`: the
+same parse as XHTML, in which every page is a `<div class="page">`. The text
+read from it is identical to the plain text, so nothing is re-embedded for it;
+what it adds is `page_start` and `page_end` on every chunk, the pages the
+chunk's first and last word stand on. Documents indexed before this keep their
+points as they are and gain the two fields when they change or at the next
+`full` run. A chunk whose words cannot be found in the text again carries
+neither field, never a guessed page.
+
+With `extraction.engine: docling`, the classes document, spreadsheet
+(`.xlsx .xls .ods`), presentation, web (`.html .htm`) and image are converted
+by docling-serve instead. The markdown it returns is split at headings and
+blocks, and a long table into row groups that repeat its header (chunk
+strategy `auto`). The payload field `extraction` names the extractor of every point:
+`native`, `tika` or `docling`.
+
+`chunking.max_chars` caps every chunk at a number of characters after the
+chunker has run, cutting at paragraph, line or word breaks where it can.
+Word counts alone do not bound the tokens: a spreadsheet row or table line
+without spaces is a single "word" of thousands of characters.
+
 Markdown bypassing Tika is a correctness requirement, not an optimisation:
 Tika's plaintext handler strips the `#` markers, which are the only signal
 the heading-aware chunker has.
@@ -123,8 +240,11 @@ a release forces a clean re-embedding on the next run.
 
 | Scenario | Behaviour |
 |---|---|
+| **A chunk is longer than the model's context** | the endpoint rejects it (llama.cpp and LocalAI answer `larger than the max context size`, OpenAI `maximum context length`). The batch is embedded chunk by chunk, and a rejected chunk is halved and embedded again, at most six times. Only if a piece still does not fit is that one document recorded as `failed_embed`; the run continues. Set `chunking.max_chars` to avoid the extra requests |
+| **docling-serve fails on a document** | with `extraction.fallback: true` (the default) the same file is extracted with Tika and a warning names the reason; with `false` the document becomes `failed_extract`. The run continues either way |
 | **Embeddings endpoint dies mid-run** | the batch is retried `QI_EMBED_RETRIES` times, then the run fails. Committed documents stay; **no sweep, no delete phase**. The next run resumes at the first uncommitted document |
 | **Dimension conflict** | `ensure_collection` raises before any write, naming the existing dimension, the model's dimension, and the way out (`full_scope: collection`) |
+| **Collection declares an unknown data class** | the run embeds with `professional_secret` (fail closed) and records a warning event naming the value; a gateway that does not clear the model for that class rejects the requests, and the run fails like any embedding failure |
 | **Two jobs, one collection, different models** | a validation error at load time, visible under `GET /v1/config`. Second line of defense: `ensure_collection` compares against `_collection_meta` |
 | **rclone auth failure** | non-zero exit ⇒ `status=failed`, `sync_stderr_tail` stored, the scan phase is never entered, **nothing is deleted** |
 | **Tika OOM on a huge PDF** | never reached — `QI_MAX_FILE_BYTES` skips it. For smaller files the forked parser child dies, the server survives, the ingester sees a 5xx, retries twice, and records `failed_extract` for that one document |
@@ -185,6 +305,135 @@ never run and starts at the next start of the service. `last_run_id` of a
 document, and the `run_id` filter of `GET /v1/jobs/{id}/documents`, can name a
 run that no longer exists; that is cosmetic.
 
+## State database
+
+`ingest.db` below `QI_STATE_DIR` holds the documents a job tracks and the run
+history. Its schema migrates **forward only**: at startup every step above the
+stored version is applied in one transaction, and a database written by a newer
+release is refused instead of read. Going back to an older release therefore
+means restoring the state volume from before the upgrade (or starting with an
+empty one, see the failure scenarios above).
+
+| Version | Change |
+|---|---|
+| 1 | `documents`, `runs`, `run_events`, `schema_meta` |
+| 2 | progress columns of a run (`dry_run`, `files_done`, `phase`, `current`) |
+| 3 | `documents.rights_sha`, the access fields last written |
+| 5 | `documents.extraction`, the extractor of a document (`native`, `tika`, `docling`); `NULL` for rows written before |
+
+Version 4 is not used. No step changes `params_sha`, so an upgrade never
+re-embeds a document by itself.
+
+## Tuning the chunking
+
+Two endpoints try chunking and extraction settings on a few files of a job without touching
+its collection, its state or its run history. Both read the files as the
+job's last sync left them (a local source as it is), so a remote source needs
+one run or dry run first; without any file the answer is `409`. Files are
+named by their path relative to the source root, as the document listing names
+them, and only paths the job's own scan yields are accepted (`422` otherwise).
+At most 10 files per request; without `files`, `sample` files (default 3) are
+spread over the scan. `chunking` is laid over the job's own settings, so
+`{"words": 300}` keeps the job's overlap; the result must still be valid.
+`chunking.max_chars` sets a cap (at least 200), and `"max_chars": null`
+removes the job's cap for the variant. `extraction` (`engine`, `fallback`) is
+laid over the job's `extraction` the same way and checked like a job's:
+`{"engine": "docling"}` is refused with `422` unless `QI_DOCLING_URL` is set.
+A file that docling fails on is skipped (`failed_extract`) when the variant
+turns `fallback` off, and extracted with Tika otherwise.
+
+### Preview
+
+```
+POST /v1/jobs/{job_id}/chunk-preview
+{"files": ["manuals/pump.pdf"], "chunking": {"words": 300, "overlap": 30},
+ "extraction": {"engine": "docling"}, "max_chunks": 50}
+```
+
+Extracts and chunks, embeds and writes nothing:
+
+```json
+{
+  "job_id": "manuals",
+  "chunking": {"strategy": "auto", "words": 300, "overlap": 30, "max_chars": null},
+  "extraction": {"engine": "docling", "fallback": true},
+  "files": [
+    {"rel_path": "manuals/pump.pdf", "size": 48211, "status": "ok", "error": null,
+     "media_type": "application/pdf", "extraction": "docling", "notes": [],
+     "chunk_count": 14, "truncated": false,
+     "chunks": [{"index": 0, "text": "...", "chars": 1841, "words": 300,
+                 "page_start": 1, "page_end": 2}]}
+  ],
+  "summary": {"files": 1, "chunks": 14, "min_chars": 402, "max_chars": 1985, "avg_chars": 1710}
+}
+```
+
+`status` is `ok`, `no_text`, `unsupported`, `too_large` or `failed_extract`
+(with `error`). Per file, `extraction` names the extractor that produced the
+text (`native`, `tika` or `docling`, after any fallback) and `notes` says why
+docling fell back to Tika.
+
+### Sandbox
+
+```
+POST /v1/sandbox
+{"job_id": "manuals", "files": [], "sample": 5, "chunking": {"words": 300},
+ "extraction": {"engine": "docling", "fallback": true}, "ttl_seconds": 3600}
+```
+
+answers `202` and builds, in the background, a temporary collection
+`_tune_<id>` on the job's connection: the sample, extracted and chunked with
+the variant, embedded with the job's model and written with the job's access fields
+(`acl_tags`, `acl_users`, `acl_groups`, per folder as a run would write them),
+with the job's `hybrid` setting. A job whose source derives its rights per
+folder (`rights.provider`) is the exception: its sandbox points carry
+`acl_tags` and empty `acl_users` and `acl_groups`, so they are readable by
+nobody instead of by everyone the job-wide lists name; the record says so with
+`"rights": "none"` (otherwise `"job"`).
+
+A request may name the sandbox's readers explicitly:
+
+```
+POST /v1/sandbox
+{"job_id": "manuals", "readers": {"users": ["jdoe"], "groups": ["/tuning"]}}
+```
+
+Every sandbox point then carries exactly these values in `acl_users` and
+`acl_groups` (sorted, without duplicates), in place of the job's rights or a
+provider's empty lists; `acl_tags` stay the job's. The record reports
+`"rights": "readers"` and the lists under `readers` (`null` without them).
+`readers` needs at least one user or group: `{}` or two empty lists are refused
+with `422`, as is an unknown field. This lets a measurement search the sandbox
+under its own identity on a search side that filters by `acl_users` and
+`acl_groups`, also for a job with a rights provider. The sandbox lives at most
+`ttl_seconds` and holds only the sample, so the readers should be the person
+running the measurement. `GET /health` lists the feature `sandbox_readers`
+when the build accepts `readers` (an older build refuses the field with `422`).
+
+Its `_collection_meta` record carries the target collection's `data_class` and
+a `sandbox` record:
+
+```json
+{"id": "3f9c0a1b2d4e", "collection": "_tune_3f9c0a1b2d4e", "job_id": "manuals",
+ "target_collection": "manuals", "connection": "primary", "status": "building",
+ "created_at": "...", "expires_at": "...", "chunking": {...},
+ "extraction": {"engine": "docling", "fallback": true}, "hybrid": false,
+ "rights": "job", "readers": null, "files": ["..."], "documents": 0, "chunks": 0, "indexed": [], "skipped": [],
+ "error": null, "data_class": "internal", "embedding_model": "nomic-embed-text"}
+```
+
+`indexed` grows by one entry per document written,
+`{"rel_path": "...", "extraction": "docling", "chunks": 12, "notes": []}`, and
+every point carries the payload field `extraction` as a run writes it.
+
+`GET /v1/sandbox/{id}` shows the same object; `status` becomes `ready` or
+`failed` (with `error`). `GET /v1/sandbox` lists all sandboxes,
+`DELETE /v1/sandbox/{id}` removes one at once. `ttl_seconds` lies between 60
+and 86400 (default 3600); a sweep removes expired sandboxes, collection and
+meta record, at startup and every minute. It reads the meta records, so a
+restart forgets none. At most 5 sandboxes exist at a time (`409` beyond) and
+one holds at most 5000 chunks. Neither endpoint is offered over MCP.
+
 ## Metrics
 
 `GET /metrics` (Prometheus text format):
@@ -240,7 +489,9 @@ degraded on that basis.
    and `current`; `dry_run` marks a dry run.
 4. `GET /v1/jobs/{id}/documents` — what happened to each file the job tracks:
    `indexed`, `skipped_no_text`, `skipped_too_large`, `skipped_unsupported`,
-   `failed_extract` or `failed_embed`, with the last error. `status=` filters,
+   `failed_extract` or `failed_embed`, with the last error, and `extraction`, the
+   extractor that read it (`native`, `tika`, `docling`; `null` for documents
+   last indexed by a release before 1.3). `status=` filters,
    `q=` searches the path, `run_id=` lists what one run touched (a file the run
    found unchanged is not touched and is not listed).
 5. `POST /v1/config/validate` with `{"raw": "<catalog text>"}` — whether a

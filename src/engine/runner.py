@@ -24,17 +24,31 @@ from qdrant_client.models import PointStruct
 
 from catalog.schema import ACCESS_FIELDS, JobConfig, LocalSource
 from chunk import chunk_paragraphs
+from chunk.cap import cap_chunks, halve
+from chunk.pages import page_ranges
 from config import Settings
-from embed.client import EmbedderProtocol, EmbeddingUnavailableError
+from embed.client import (
+    EmbedderProtocol,
+    EmbeddingInputTooLongError,
+    EmbeddingUnavailableError,
+)
+from embed.data_class import DATA_CLASS_FIELD, FAIL_CLOSED_DATA_CLASS, resolve_data_class
 from engine.guards import check_vanished_deletion
 from engine.modes import access_sha, job_params_sha, sha256_file, sha256_text
 from engine.progress import DEFAULT_INTERVAL, ProgressFlusher
-from extract import ProcessedFile, TikaClient, TikaError, process_file
+from extract import (
+    DoclingClient,
+    DoclingError,
+    ProcessedFile,
+    TikaClient,
+    TikaError,
+    process_file,
+)
 from sources import ScannedFile, scan_tree, sync_job
 from sources.rclone import SyncResult
 from state import DocumentRow, RunRow, StateStore, now_iso
 from state.models import RunTrigger
-from store import QdrantWriter, point_id
+from store import QdrantWriter, point_id, point_vector
 
 log = logging.getLogger("engine")
 
@@ -42,6 +56,14 @@ Mode = Literal["full", "append", "upsert"]
 FullScope = Literal["job", "collection"]
 
 SyncFn = Callable[[JobConfig, Settings], SyncResult]
+
+# How often a chunk the embeddings endpoint rejects as too long is halved before
+# the document is given up: 6 halvings leave 1/64 of the chunk.
+_MAX_SPLIT_DEPTH = 6
+
+
+class _ChunkTooLongError(Exception):
+    """A chunk stayed too long for the model after every split."""
 ShouldAbort = Callable[[], bool]
 
 
@@ -54,10 +76,11 @@ class JobRunner:
         state: StateStore,
         writer_factory: Callable[[str], QdrantWriter],
         tika: TikaClient,
-        embedder_factory: Callable[[str], EmbedderProtocol],
+        embedder_factory: Callable[[str, str], EmbedderProtocol],
         sync_fn: SyncFn | None = None,
         progress_interval: float = DEFAULT_INTERVAL,
         clock: Callable[[], float] = time.monotonic,
+        docling: DoclingClient | None = None,
     ) -> None:
         self._progress_interval = progress_interval
         self._clock = clock
@@ -66,11 +89,15 @@ class JobRunner:
         # Resolved per run from the job's target connection -- see _execute.
         self._writer_factory = writer_factory
         self._tika = tika
+        self._docling = docling
         self._embedder_factory = embedder_factory
         self._sync: SyncFn = sync_fn if sync_fn is not None else sync_job
         # Documents whose access fields a run rewrote without re-embedding,
         # per run id; reported as one event when the scan ends.
         self._access_updates: dict[str, int] = {}
+        # The data class of the target collection, per run id; read once when
+        # the run starts embedding and sent with every embedding request.
+        self._data_classes: dict[str, str] = {}
 
     # ── public entry ─────────────────────────────────────────────────────────
 
@@ -127,8 +154,14 @@ class JobRunner:
             run.error = f"{type(exc).__name__}: {exc}"
             self._state.add_event(run.run_id, "error", run.error)
 
+        self._data_classes.pop(run.run_id, None)
         if run.status == "running":
             run.status = "success"
+        if self._docling is not None and job.extraction.engine == "docling":
+            # Results of tasks this run gave up on would otherwise stay in
+            # docling-serve's memory; anything older than one document's
+            # timeout no longer belongs to a conversion in flight.
+            self._docling.clear_stale_results(self._settings.docling_timeout + 60.0)
         run.finished_at = now_iso()
         run.phase = None
         run.current = None
@@ -189,20 +222,24 @@ class JobRunner:
         # Phase 2: embedding probe and collection preparation.
         assert job.embedding.model is not None  # guaranteed by the loader
         model = job.embedding.model
-        embedder = self._embedder_factory(model)
+        # The class comes from the collection alone, and is known before the
+        # first request: the dimension probe is an embedding request too.
+        data_class = self._data_class(writer, job, run, collection)
+        self._data_classes[run.run_id] = data_class
+        embedder = self._embedder_factory(model, data_class)
         vector_dim = embedder.probe_dimension()
         run.embed_calls += 1
 
         if not dry_run:
             if mode == "full" and scope == "collection":
                 # The supported way to change a collection's model/dimension.
-                writer.recreate_collection(collection, vector_dim)
+                writer.recreate_collection(collection, vector_dim, hybrid=job.target.hybrid)
                 self._state.delete_documents_for_collection(collection)
                 writer.upsert_meta(collection, model, vector_dim)
             elif mode == "full":
                 # Forget job state so every document re-extracts and re-embeds.
                 self._state.delete_documents_for_job(job.id)
-            writer.ensure_collection(collection, vector_dim, model)
+            writer.ensure_collection(collection, vector_dim, model, hybrid=job.target.hybrid)
 
         # Phase 3: scan.
         scan_root = (
@@ -278,6 +315,30 @@ class JobRunner:
 
         if not dry_run:
             writer.upsert_meta(collection, model, vector_dim)
+
+    def _data_class(
+        self, writer: QdrantWriter, job: JobConfig, run: RunRow, collection: str
+    ) -> str:
+        """The data class of the target collection, logged once per run."""
+        meta = writer.read_meta(collection)
+        data_class = resolve_data_class(meta)
+        if data_class == FAIL_CLOSED_DATA_CLASS and meta is not None:
+            raw = meta.get(DATA_CLASS_FIELD)
+            if raw != FAIL_CLOSED_DATA_CLASS:
+                message = (
+                    f"collection '{collection}' declares the unknown data class "
+                    f"{raw!r}; embedding as '{FAIL_CLOSED_DATA_CLASS}'"
+                )
+                log.warning("[%s] %s", job.id, message)
+                self._state.add_event(run.run_id, "warning", message)
+        log.info(
+            "[%s] run %s embeds for collection '%s' with data class '%s'",
+            job.id,
+            run.run_id,
+            collection,
+            data_class,
+        )
+        return data_class
 
     def _warn_unused_rules(
         self, job: JobConfig, run: RunRow, files: Sequence[ScannedFile]
@@ -412,9 +473,15 @@ class JobRunner:
 
         try:
             processed = process_file(
-                file.abs_path, file.rel_path, job.chunking, self._settings, self._tika
+                file.abs_path,
+                file.rel_path,
+                job.chunking,
+                self._settings,
+                self._tika,
+                extraction=job.extraction,
+                docling=self._docling,
             )
-        except TikaError as exc:
+        except (TikaError, DoclingError) as exc:
             run.docs_failed += 1
             if not dry_run:
                 self._save_row(
@@ -433,6 +500,9 @@ class JobRunner:
             )
             return {source}
 
+        for note in processed.notes:
+            self._state.add_event(run.run_id, "warning", note, source=source)
+
         if processed.status == "unsupported":
             if not dry_run:
                 self._save_row(
@@ -445,6 +515,7 @@ class JobRunner:
                     content_sha=content_sha,
                     media_type=processed.media_type,
                     rights_sha=written_rights,
+                    extraction=processed.extraction,
                 )
             return {source}
 
@@ -469,6 +540,7 @@ class JobRunner:
                     content_sha=content_sha,
                     media_type=processed.media_type,
                     rights_sha=written_rights,
+                    extraction=processed.extraction,
                 )
             return {source}
 
@@ -535,10 +607,28 @@ class JobRunner:
         text_sha: str,
         model: str,
     ) -> bool:
-        embedder = self._embedder_factory(model)
+        embedder = self._embedder_factory(model, self._data_classes[run.run_id])
         batch_size = job.embedding.batch_size or self._settings.embed_batch_size
-        vectors = embedder.embed_all(chunks, batch_size)
-        run.embed_calls += math.ceil(len(chunks) / max(1, batch_size))
+        try:
+            chunks, vectors = self._embed_chunks(embedder, chunks, batch_size, run)
+        except _ChunkTooLongError as exc:
+            run.docs_failed += 1
+            previous = self._state.get_document(job.id, source)
+            self._save_row(
+                job,
+                run,
+                file,
+                source,
+                "failed_embed",
+                params_sha,
+                content_sha=content_sha,
+                text_sha=text_sha,
+                media_type=processed.media_type,
+                last_error=str(exc),
+                rights_sha=previous.rights_sha if previous is not None else None,
+            )
+            self._state.add_event(run.run_id, "error", str(exc), source=source)
+            return False
 
         if len(vectors) != len(chunks):
             run.docs_failed += 1
@@ -557,6 +647,7 @@ class JobRunner:
                 media_type=processed.media_type,
                 last_error=f"{len(chunks)} chunks but {len(vectors)} vectors",
                 rights_sha=previous.rights_sha if previous is not None else None,
+                extraction=processed.extraction,
             )
             return False
 
@@ -570,6 +661,9 @@ class JobRunner:
         # rights of its container.
         access = job.target.access_payload(file.rel_path)
         file_name = rel_path.rsplit("/", 1)[-1]
+        # Over the chunks that are really written, so a chunk split further on
+        # the way still gets its own pages.
+        pages = page_ranges(processed.text, processed.page_starts or [], chunks)
         points = []
         for index, (chunk, vector) in enumerate(zip(chunks, vectors, strict=True)):
             payload: dict[str, object] = {
@@ -591,11 +685,19 @@ class JobRunner:
                 "content_sha256": content_sha,
                 "ingested_at": ingested_at,
                 "embedding_model": model,
+                "extraction": processed.extraction,
             }
+            page = pages[index]
+            if page is not None:
+                payload["page_start"], payload["page_end"] = page
             payload.update(access)
             payload.update(job.target.extra_payload)
             points.append(
-                PointStruct(id=point_id(job.id, source, index), vector=vector, payload=payload)
+                PointStruct(
+                    id=point_id(job.id, source, index),
+                    vector=point_vector(vector, chunk, hybrid=job.target.hybrid),
+                    payload=payload,
+                )
             )
 
         writer.upsert_points(job.target.collection, points)
@@ -616,8 +718,54 @@ class JobRunner:
             chunk_count=len(points),
             rel_path=rel_path,
             rights_sha=access_sha(access),
+            extraction=processed.extraction,
         )
         return True
+
+    def _embed_chunks(
+        self,
+        embedder: EmbedderProtocol,
+        chunks: list[str],
+        batch_size: int,
+        run: RunRow,
+    ) -> tuple[list[str], list[list[float]]]:
+        """Vectors for ``chunks``; chunks the endpoint rejects as too long are
+        halved until they fit. Returns the chunks that were really embedded.
+
+        Raises _ChunkTooLongError when a piece is still too long after
+        _MAX_SPLIT_DEPTH halvings; EmbeddingUnavailableError passes through and
+        aborts the run, since then the endpoint itself is the problem.
+        """
+        try:
+            vectors = embedder.embed_all(chunks, batch_size)
+            run.embed_calls += math.ceil(len(chunks) / max(1, batch_size))
+            return chunks, vectors
+        except EmbeddingInputTooLongError:
+            pass
+
+        # The batch held at least one chunk above the model's context. Embed
+        # one by one so the good chunks keep their text, and split the others.
+        out_chunks: list[str] = []
+        out_vectors: list[list[float]] = []
+        for chunk in chunks:
+            pending: list[tuple[str, int]] = [(chunk, 0)]
+            while pending:
+                piece, depth = pending.pop(0)
+                try:
+                    vector = embedder.embed_all([piece], 1)
+                    run.embed_calls += 1
+                except EmbeddingInputTooLongError as exc:
+                    halves = halve(piece)
+                    if depth >= _MAX_SPLIT_DEPTH or len(halves) < 2:
+                        raise _ChunkTooLongError(
+                            f"a chunk of {len(piece)} characters stays above the "
+                            f"context of the embedding model: {exc}"
+                        ) from exc
+                    pending[0:0] = [(half, depth + 1) for half in halves]
+                    continue
+                out_chunks.append(piece)
+                out_vectors.extend(vector)
+        return out_chunks, out_vectors
 
     def _reconcile_access(
         self,
@@ -674,8 +822,9 @@ class JobRunner:
         for embedded in processed.embedded:
             embedded_source = f"{parent_source}!{embedded.name}"
             current.add(embedded_source)
-            chunks = chunk_paragraphs(
-                embedded.text, job.chunking.words, job.chunking.overlap
+            chunks = cap_chunks(
+                chunk_paragraphs(embedded.text, job.chunking.words, job.chunking.overlap),
+                job.chunking.max_chars,
             )
             if not chunks:
                 continue
@@ -685,6 +834,7 @@ class JobRunner:
                 text=embedded.text,
                 media_type=embedded.media_type,
                 title=embedded.name,
+                extraction="tika",
             )
             if self._index_document(
                 writer,
@@ -771,6 +921,7 @@ class JobRunner:
         last_error: str | None = None,
         rel_path: str | None = None,
         rights_sha: str | None = None,
+        extraction: str | None = None,
     ) -> None:
         self._state.upsert_document(
             DocumentRow(
@@ -790,5 +941,6 @@ class JobRunner:
                 last_run_id=run.run_id,
                 indexed_at=now_iso(),
                 rights_sha=rights_sha,
+                extraction=extraction,
             )
         )

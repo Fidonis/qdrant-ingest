@@ -25,7 +25,9 @@ from catalog.secrets import explain_missing
 from config import Settings
 
 # Sections of `defaults:` that are mixed under every job (job keys win).
-_DEFAULTS_SECTIONS = frozenset({"embedding", "chunking", "filters", "schedule", "safety"})
+_DEFAULTS_SECTIONS = frozenset(
+    {"embedding", "chunking", "extraction", "filters", "schedule", "safety"}
+)
 
 
 @dataclass(frozen=True)
@@ -162,6 +164,15 @@ def _validate_local_path(job: JobConfig, settings: Settings) -> list[CatalogIssu
     return []
 
 
+DOCLING_NOT_CONFIGURED = "extraction.engine is docling but QI_DOCLING_URL is not set"
+
+
+def _validate_extraction(job: JobConfig, settings: Settings) -> list[CatalogIssue]:
+    if job.extraction.engine == "docling" and not settings.docling_url.strip():
+        return [CatalogIssue(job.id, "extraction.engine", DOCLING_NOT_CONFIGURED)]
+    return []
+
+
 def _cross_job_issues(jobs: list[JobConfig], settings: Settings) -> list[CatalogIssue]:
     issues: list[CatalogIssue] = []
 
@@ -243,6 +254,25 @@ def _cross_job_issues(jobs: list[JobConfig], settings: Settings) -> list[Catalog
             )
         elif previous is None:
             connection_by_collection[job.target.collection] = (connection, job.id)
+
+    # Hybrid retrieval is a property of the collection (its sparse vector is
+    # declared when it is created), so its jobs must agree on it.
+    hybrid_by_collection: dict[str, tuple[bool, str]] = {}
+    for job in enabled:
+        hybrid = job.target.hybrid
+        previous_hybrid = hybrid_by_collection.get(job.target.collection)
+        if previous_hybrid is not None and previous_hybrid[0] != hybrid:
+            issues.append(
+                CatalogIssue(
+                    job.id,
+                    "target.hybrid",
+                    f"collection '{job.target.collection}' is served with hybrid: "
+                    f"{str(previous_hybrid[0]).lower()} by job '{previous_hybrid[1]}'; "
+                    "every job of a collection must set the same value",
+                )
+            )
+        elif previous_hybrid is None:
+            hybrid_by_collection[job.target.collection] = (hybrid, job.id)
 
     return issues
 
@@ -360,6 +390,7 @@ def _validate_document(
         result.errors.extend(_validate_schedule(job))
         result.errors.extend(_validate_secrets(job, env))
         result.errors.extend(_validate_local_path(job, settings))
+        result.errors.extend(_validate_extraction(job, settings))
         result.errors.extend(_validate_embedding_model(job))
         result.errors.extend(_validate_connection_ref(job, known_connections))
         result.jobs.append(job)

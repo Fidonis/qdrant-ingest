@@ -67,6 +67,17 @@ class Settings(BaseSettings):
     tika_sniff_unknown: bool = False
     min_chars_per_page: int = 100
 
+    # Docling (optional second extractor, selected per job with extraction.engine)
+    #
+    # Empty url = not configured: a job that asks for docling is refused at load.
+    # docling-serve converts layout, tables and reading order to markdown; the
+    # ingester chunks that markdown itself, so no tokenizer is ever downloaded.
+    docling_url: str = ""
+    docling_api_key: str = ""
+    docling_timeout: float = 900.0
+    docling_poll_wait: float = 5.0
+    docling_ocr_languages: str = "de,en"
+
     # Extraction limits and chunking
     max_file_bytes: int = 209_715_200
     sheet_rows: int = 40
@@ -95,6 +106,12 @@ class Settings(BaseSettings):
     oidc_audience: str = "mcp-qdrant-ingest"
     oidc_operator_role: str = "qdrant-ingest-operator"
     oidc_jwks_cache_ttl: int = 3600
+    # Internal addresses for the signing keys, for a container without a route to
+    # the public issuer URL. Only the prefixed names: a stack may define an
+    # unprefixed OIDC_JWKS_URL for other services, with a certificate this
+    # container may not trust, and that must not switch the feature on unasked.
+    oidc_jwks_url: str = Field(default="", validation_alias="QI_OIDC_JWKS_URL")
+    oidc_discovery_url: str = Field(default="", validation_alias="QI_OIDC_DISCOVERY_URL")
 
     # Data directories — fixed container paths, overridable for tests
     state_dir: str = "/data/state"
