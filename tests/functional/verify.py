@@ -21,10 +21,14 @@ from xml.sax.saxutils import escape
 
 import httpx
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
+from connections.crypto import encrypt  # noqa: E402
+
 HERE = Path(__file__).parent
 WORK = HERE / "work"
 LOCAL = WORK / "local"
 CONFIG_LIVE = HERE / "config-live"
+CATALOG_LIVE = CONFIG_LIVE / "catalog"
 
 INGEST = "http://localhost:18300"
 QDRANT = "http://localhost:16333"
@@ -32,6 +36,8 @@ STUB = "http://localhost:18090"
 
 API_HEADERS = {"Authorization": "Bearer functional-test-token"}
 QDRANT_HEADERS = {"api-key": "functional-test-key"}
+# QI_CONNECTIONS_SECRET of the ingest service in docker-compose.yml.
+CONNECTIONS_SECRET = "functional-test-secret"
 META_NAMESPACE = uuid.UUID("9e3a5c2f-8b7d-4f1e-a6b3-2d8c9e4f1a02")
 
 _passed = 0
@@ -340,7 +346,7 @@ def phase_install_config() -> None:
     unauthorized = httpx.get(f"{INGEST}/v1/jobs", timeout=10.0)
     check(unauthorized.status_code == 401, "missing bearer token yields 401")
 
-    shutil.copyfile(HERE / "jobs.yaml", CONFIG_LIVE / "jobs.yaml")
+    shutil.copyfile(HERE / "jobs.yaml", CATALOG_LIVE / "jobs.yaml")
     reloaded = api("POST", "/v1/config/reload").json()
     check(reloaded["valid"] is True, "catalog is valid after reload")
     jobs = api("GET", "/v1/jobs").json()
@@ -500,11 +506,24 @@ def phase_append() -> None:
     )
 
 
+def write_connections() -> None:
+    """Declare the stack's Qdrant as the connection every job writes to."""
+    api_key = encrypt(QDRANT_HEADERS["api-key"], CONNECTIONS_SECRET)
+    (CATALOG_LIVE / "connections.yaml").write_text(
+        "version: 1\n"
+        "connections:\n"
+        "  - name: primary\n"
+        "    url: http://qdrant:6333\n"
+        f"    api_key: {api_key}\n"
+    )
+
+
 def main() -> None:
     print("Resetting work directories")
     shutil.rmtree(WORK, ignore_errors=True)
     shutil.rmtree(CONFIG_LIVE, ignore_errors=True)
-    CONFIG_LIVE.mkdir(parents=True)
+    CATALOG_LIVE.mkdir(parents=True)
+    write_connections()
     write_test_documents()
 
     print("Building the ingest image")
