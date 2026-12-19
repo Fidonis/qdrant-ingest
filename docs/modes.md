@@ -52,7 +52,9 @@ Properties:
   with a new dimension and rewrites `_collection_meta`.
 
 `_collection_meta` is never deleted — it lives in its own collection and is
-rewritten idempotently at the end of every successful run. Payload indexes
+rewritten idempotently at the end of every successful run. The rewrite sets
+only the fields the ingester owns (`collection`, `embedding_model`,
+`vector_dimension`); others, such as `data_class`, are kept. Payload indexes
 are recreated inside `ensure_collection` on every call, because deleting a
 collection destroys them.
 
@@ -123,6 +125,15 @@ The flag defaults to `true` and is valid only for `mode: upsert` (requested or
 taken from the job); any other mode is refused with 422. The MCP tools do not
 offer it.
 
+## Review and blocked documents
+
+Two things can keep a scanned file out of the index in every mode, see
+[curation.md](curation.md): a file on the job's block list is skipped before it
+is extracted, and in review mode a document that was never indexed waits with
+status `pending_review` until it is approved. A blocked or pending file still
+counts as seen, so neither is a reason for the deletion guards or for a vanished
+deletion.
+
 ## Change detection
 
 After `rclone sync` onto a local target the local file carries the *source's*
@@ -142,7 +153,8 @@ re-download everything with fresh modtimes. Without it, that would re-embed
 the entire corpus — metered and rate-limited.
 
 Stage 4 covers `params_sha = sha256(model, strategy, words, overlap,
-CHUNKER_VERSION, tika options, sheet rows, …)`. Raising `words` from 400 to
+CHUNKER_VERSION, tika options, sheet rows, …)`, extended by `chunking.table`
+and `document_metadata` only when a job sets them. Raising `words` from 400 to
 512 therefore re-chunks the corpus correctly on the next run, with no manual
 full reindex.
 

@@ -1,5 +1,6 @@
 """GET /v1/jobs/{id}/documents: what happened to each file of a job."""
 
+import os
 from typing import Any
 
 from conftest import AUTH, ApiHarness
@@ -149,3 +150,45 @@ def test_run_rows_carry_the_progress_fields(api: ApiHarness) -> None:
     assert run["dry_run"] is True
     assert (run["files_seen"], run["files_done"]) == (1, 1)
     assert run["phase"] is None  # finished
+
+
+def test_the_listing_names_the_extractor_of_each_document(api: ApiHarness) -> None:
+    api.write_jobs_yaml(api.default_job())
+    api.engine.startup(fire_startup_runs=False)
+    api.env.write_doc("notes.md", "# Notes\n\nplain markdown, read directly")
+    api.env.write_doc("report.pdf", "%PDF-1.4 stand-in")
+    api.env.tika.set_response(
+        "report.pdf",
+        [{"X-TIKA:content": "text of the report " * 20, "Content-Type": "application/pdf"}],
+    )
+    run = api.engine.run_sync("job-a", "manual_rest")
+    assert run.status == "success", run.error
+    # A row of an earlier release, written before the extractor was recorded.
+    api.env.state.upsert_document(
+        make_document(source="local://docs/old.pdf", rel_path="old.pdf")
+    )
+
+    items = {item["rel_path"]: item for item in _get(api)["items"]}
+    assert items["notes.md"]["extraction"] == "native"
+    assert items["report.pdf"]["extraction"] == "tika"
+    assert "extraction" in items["old.pdf"]
+    assert items["old.pdf"]["extraction"] is None
+
+
+def test_an_unchanged_document_keeps_its_extractor(api: ApiHarness) -> None:
+    api.write_jobs_yaml(api.default_job())
+    api.engine.startup(fire_startup_runs=False)
+    path = api.env.write_doc("report.pdf", "%PDF-1.4 stand-in")
+    api.env.tika.set_response(
+        "report.pdf",
+        [{"X-TIKA:content": "text of the report " * 20, "Content-Type": "application/pdf"}],
+    )
+    api.engine.run_sync("job-a", "manual_rest")
+    # Touch only: stage 2 rewrites the row from the stored one.
+    stat = path.stat()
+    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 10_000))
+    api.engine.run_sync("job-a", "manual_rest")
+
+    row = api.env.state.get_document("job-a", "local://docs/report.pdf")
+    assert row is not None
+    assert row.extraction == "tika"

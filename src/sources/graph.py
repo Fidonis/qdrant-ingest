@@ -478,9 +478,10 @@ def sync_graph(
     transport: httpx.BaseTransport | None = None,
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.time,
+    registry_values: Mapping[str, str] | None = None,
 ) -> list[str]:
     """Bring the job's cache directory up to date with the drive; returns warnings."""
-    certificate = resolve_source_secret(source, "certificate", environ)
+    certificate = resolve_source_secret(source, "certificate", environ, registry_values)
     client = GraphClient(source, certificate, transport=transport, sleep=sleep, clock=clock)
     try:
         return _sync(client, job, source, settings, clock)

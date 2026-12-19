@@ -174,9 +174,16 @@ def save_manifest(path: Path, manifest: Mapping[str, Any]) -> None:
 
 
 def resolve_source_secret(
-    source: NativeSource, field_name: str, environ: Mapping[str, str]
+    source: NativeSource,
+    field_name: str,
+    environ: Mapping[str, str],
+    registry_values: Mapping[str, str] | None = None,
 ) -> str:
-    """The value of one secret field, from the environment and the local store."""
+    """The value of one secret field: fetched from the connection registry for
+    this run (``registry_values``, see sources.rclone.sync_job), or from the
+    environment and the local store."""
+    if registry_values and field_name in registry_values:
+        return registry_values[field_name]
     ref = source.secret_env_names().get(field_name)
     if ref is None:
         raise SourceError(f"source field '{field_name}' is not set")

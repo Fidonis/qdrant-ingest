@@ -291,9 +291,10 @@ def sync_imap(
     environ: Mapping[str, str],
     *,
     session_factory: SessionFactory | None = None,
+    registry_values: Mapping[str, str] | None = None,
 ) -> list[str]:
     """Bring the job's cache directory up to date with the mailbox; returns warnings."""
-    password = resolve_source_secret(source, "password", environ)
+    password = resolve_source_secret(source, "password", environ, registry_values)
     factory = session_factory or ImaplibSession.connect
     session = factory(source, password)
     try:

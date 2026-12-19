@@ -13,9 +13,17 @@ import os
 import subprocess
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
+from catalog.connect import (
+    CORRELATION_ID,
+    CredentialRegistry,
+    SourceSecrets,
+    is_connect_ref,
+    resolve_source_secrets,
+    source_host,
+)
 from catalog.schema import (
     AzureBlobSource,
     FtpSource,
@@ -66,14 +74,78 @@ def _single_line_pem(pem: str) -> str:
     return pem.strip().replace("\r\n", "\n").replace("\n", "\\n")
 
 
+@dataclass
+class RemoteConfig:
+    """What rclone needs for one source.
+
+    ``conf_text`` goes into the per-job ``rclone.conf``. ``env`` holds the
+    options whose value came from the connection registry: they reach rclone
+    as ``RCLONE_CONFIG_<REMOTE>_<OPTION>`` variables of its process only, so
+    they are never written to disk.
+    """
+
+    conf_text: str
+    remote: str
+    env: dict[str, str] = field(default_factory=dict, repr=False)
+
+
+def _env_option(label: str, option: str) -> str:
+    # rclone's ConfigToEnv: the remote name upper-cased as it is (a '-' stays),
+    # the option name with '-' as '_'.
+    return "RCLONE_CONFIG_" + f"{label}_{option.replace('-', '_')}".upper()
+
+
 def build_remote_config(
     source: SourceConfig,
     environ: Mapping[str, str],
     obscure: ObscureFn,
 ) -> tuple[str, str]:
-    """Return ``(rclone.conf text, remote spec)`` for a non-local source."""
+    """Return ``(rclone.conf text, remote spec)`` for a non-local source.
+
+    Resolves every secret from the environment (and the store layered over
+    it); a source that references the registry goes through
+    :func:`build_remote` instead.
+    """
+    config = build_remote(source, environ, obscure)
+    return config.conf_text, config.remote
+
+
+def build_remote(
+    source: SourceConfig,
+    environ: Mapping[str, str],
+    obscure: ObscureFn,
+    secrets: SourceSecrets | None = None,
+) -> RemoteConfig:
+    """The rclone configuration of a non-local source.
+
+    ``secrets`` are the source's resolved secret fields; without them every
+    field is resolved from ``environ`` here.
+    """
     label = source.label
     lines = [f"[{label}]"]
+    env: dict[str, str] = {}
+    if secrets is None:
+        secrets = SourceSecrets(
+            values={
+                field_name: resolve_secret(ref, environ)
+                for field_name, ref in source.secret_env_names().items()
+            }
+        )
+
+    def put_secret(option: str, field_name: str, transform: ObscureFn | None = None) -> None:
+        value = secrets.values[field_name]
+        if transform is not None:
+            value = transform(value)
+        if field_name in secrets.from_registry:
+            env[_env_option(label, option)] = value
+        else:
+            lines.append(f"{option} = {value}")
+
+    def put_user(user: str) -> None:
+        if user:
+            lines.append(f"user = {user}")
+        elif secrets.username and secrets.from_registry:
+            env[_env_option(label, "user")] = secrets.username
 
     if isinstance(source, S3Source):
         lines.append("type = s3")
@@ -85,50 +157,44 @@ def build_remote_config(
         if source.access_key_id or source.secret_access_key:
             lines.append("env_auth = false")
         if source.access_key_id:
-            lines.append(f"access_key_id = {resolve_secret(source.access_key_id, environ)}")
+            put_secret("access_key_id", "access_key_id")
         if source.secret_access_key:
-            lines.append(
-                f"secret_access_key = {resolve_secret(source.secret_access_key, environ)}"
-            )
+            put_secret("secret_access_key", "secret_access_key")
         prefix = source.prefix.strip("/")
         remote_path = source.bucket + (f"/{prefix}" if prefix else "")
     elif isinstance(source, WebdavSource):
         lines.append("type = webdav")
         lines.append(f"url = {source.url}")
         lines.append(f"vendor = {source.vendor}")
-        if source.user:
-            lines.append(f"user = {source.user}")
+        put_user(source.user)
         if source.password:
-            lines.append(f"pass = {obscure(resolve_secret(source.password, environ))}")
-        remote_path = ""
+            put_secret("pass", "password", obscure)
+        remote_path = source.path.strip("/")
     elif isinstance(source, SftpSource):
         lines.append("type = sftp")
         lines.append(f"host = {source.host}")
         lines.append(f"port = {source.port}")
-        if source.user:
-            lines.append(f"user = {source.user}")
+        put_user(source.user)
         if source.password:
-            lines.append(f"pass = {obscure(resolve_secret(source.password, environ))}")
+            put_secret("pass", "password", obscure)
         if source.key_file:
-            lines.append(f"key_pem = {_single_line_pem(resolve_secret(source.key_file, environ))}")
+            put_secret("key_pem", "key_file", _single_line_pem)
         remote_path = source.path
     elif isinstance(source, SmbSource):
         lines.append("type = smb")
         lines.append(f"host = {source.host}")
-        if source.user:
-            lines.append(f"user = {source.user}")
+        put_user(source.user)
         if source.password:
-            lines.append(f"pass = {obscure(resolve_secret(source.password, environ))}")
+            put_secret("pass", "password", obscure)
         path = source.path.strip("/")
         remote_path = source.share + (f"/{path}" if path else "")
     elif isinstance(source, FtpSource):
         lines.append("type = ftp")
         lines.append(f"host = {source.host}")
         lines.append(f"port = {source.port}")
-        if source.user:
-            lines.append(f"user = {source.user}")
+        put_user(source.user)
         if source.password:
-            lines.append(f"pass = {obscure(resolve_secret(source.password, environ))}")
+            put_secret("pass", "password", obscure)
         if source.tls:
             lines.append("explicit_tls = true")
         remote_path = source.path.lstrip("/")
@@ -136,10 +202,13 @@ def build_remote_config(
         lines.append("type = drive")
         lines.append("scope = drive.readonly")
         if source.service_account_json:
-            credentials = resolve_secret(source.service_account_json, environ)
-            lines.append(f"service_account_credentials = {' '.join(credentials.split())}")
+            put_secret(
+                "service_account_credentials",
+                "service_account_json",
+                lambda value: " ".join(value.split()),
+            )
         if source.token:
-            lines.append(f"token = {resolve_secret(source.token, environ)}")
+            put_secret("token", "token")
         if source.root_folder_id:
             lines.append(f"root_folder_id = {source.root_folder_id}")
         remote_path = ""
@@ -147,9 +216,9 @@ def build_remote_config(
         lines.append("type = azureblob")
         lines.append(f"account = {source.account}")
         if source.key:
-            lines.append(f"key = {resolve_secret(source.key, environ)}")
+            put_secret("key", "key")
         if source.sas_url:
-            lines.append(f"sas_url = {resolve_secret(source.sas_url, environ)}")
+            put_secret("sas_url", "sas_url")
         prefix = source.prefix.strip("/")
         remote_path = source.container + (f"/{prefix}" if prefix else "")
     elif isinstance(source, HttpSource):
@@ -159,7 +228,7 @@ def build_remote_config(
     else:  # local and the native sources (sources.native) are never synced by rclone
         raise ValueError(f"{source.type} sources have no rclone remote")
 
-    return "\n".join(lines) + "\n", f"{label}:{remote_path}"
+    return RemoteConfig("\n".join(lines) + "\n", f"{label}:{remote_path}", env)
 
 
 def count_files(root: Path) -> int:
@@ -210,8 +279,13 @@ def execute_sync(
     dest: Path,
     job: JobConfig,
     timeout_seconds: float,
+    extra_env: Mapping[str, str] | None = None,
 ) -> SyncResult:
-    """Write the config, run rclone, and capture the outcome."""
+    """Write the config, run rclone, and capture the outcome.
+
+    ``extra_env`` reaches the rclone process only; it carries the options that
+    must not be written into ``conf_path``.
+    """
     conf_path.parent.mkdir(parents=True, exist_ok=True)
     conf_path.write_text(conf_text, encoding="utf-8")
     with contextlib.suppress(OSError):  # chmod is a no-op on some filesystems
@@ -224,7 +298,11 @@ def execute_sync(
     started = time.monotonic()
     try:
         proc = subprocess.run(
-            command, capture_output=True, text=True, timeout=timeout_seconds
+            command,
+            capture_output=True,
+            text=True,
+            timeout=timeout_seconds,
+            env={**os.environ, **extra_env} if extra_env else None,
         )
     except FileNotFoundError:
         return SyncResult(
@@ -256,8 +334,15 @@ def sync_job(
     rclone_binary: str = "rclone",
     obscure: ObscureFn | None = None,
     timeout_seconds: float = 3600.0,
+    registry: CredentialRegistry | None = None,
 ) -> SyncResult:
-    """Synchronise a job's remote source into its cache landing zone."""
+    """Synchronise a job's remote source into its cache landing zone.
+
+    Credentials from the connection registry are fetched here, once per run,
+    and handed to rclone through its process environment only. A refused or
+    unreachable account raises ``RegistryError`` and fails the run before
+    anything is synced.
+    """
     if isinstance(job.source, LocalSource):
         return SyncResult(ok=True, returncode=0, stderr_tail="", duration_seconds=0.0, skipped=True)
 
@@ -266,15 +351,46 @@ def sync_job(
     from sources.native import is_native, sync_native  # local: native imports SyncResult
 
     if is_native(job.source):
-        return sync_native(job, settings, env)
+        # Only the registry references are fetched here, like for rclone: once per
+        # run, bound to the source's host, and a refusal fails the run. Fields from
+        # the environment or the local store are read by the source itself.
+        refs = {
+            name: ref
+            for name, ref in job.source.secret_env_names().items()
+            if is_connect_ref(ref)
+        }
+        if not refs:
+            return sync_native(job, settings, env)
+        fetched = resolve_source_secrets(
+            refs,
+            env,
+            registry,
+            correlation_id=CORRELATION_ID.get() or job.id,
+            host=source_host(job.source),
+        )
+        return sync_native(job, settings, env, registry_values=fetched.values)
     if obscure is None:
 
         def obscure(value: str) -> str:
             return obscure_with_binary(rclone_binary, value)
 
-    conf_text, remote = build_remote_config(job.source, env, obscure)
+    secrets = resolve_source_secrets(
+        job.source.secret_env_names(),
+        env,
+        registry,
+        correlation_id=CORRELATION_ID.get() or job.id,
+        host=source_host(job.source),
+    )
+    config = build_remote(job.source, env, obscure, secrets)
     conf_path = Path(settings.state_dir) / f"rclone-{job.id}.conf"
     dest = Path(settings.cache_dir) / job.source.label
     return execute_sync(
-        rclone_binary, conf_text, conf_path, remote, dest, job, timeout_seconds
+        rclone_binary,
+        config.conf_text,
+        conf_path,
+        config.remote,
+        dest,
+        job,
+        timeout_seconds,
+        extra_env=config.env,
     )

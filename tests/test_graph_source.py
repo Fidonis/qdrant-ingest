@@ -417,3 +417,57 @@ def test_sharing_changes_on_a_folder_reach_the_files_below_it(
     assert run.status == "success", run.error
     plan = _by_item(wired)["Plan.docx"]
     assert plan["acl_users"] == ["dave@contoso.com"] and plan["acl_groups"] == []
+
+
+# ── tuning ───────────────────────────────────────────────────────────────────
+
+
+def _tuning(engine: EngineHarness, job: JobConfig) -> Any:
+    from engine.tuning import TuningService
+
+    return TuningService(
+        engine.settings,
+        engine.tika_client,
+        lambda _model, _data_class: engine.embeddings,
+        lambda _name: engine.writer,
+        lambda: {job.target.connection},
+    )
+
+
+def test_a_preview_reads_the_cached_files_under_their_real_names(
+    wired: EngineHarness, graph: FakeGraph
+) -> None:
+    job = _job()
+    assert wired.runner.run_job(job, "manual_rest").status == "success"
+
+    body = _tuning(wired, job).preview(job, files=[], sample=10, chunking=None, max_chunks=10)
+
+    texts = {chunk["text"] for entry in body["files"] for chunk in entry["chunks"]}
+    assert {"the plan", "the budget", "old things"} <= texts
+    assert all(entry["status"] == "ok" for entry in body["files"])
+
+
+def test_a_sandbox_of_a_graph_job_carries_the_item_fields_and_fails_closed(
+    wired: EngineHarness, graph: FakeGraph
+) -> None:
+    import time
+
+    job = _job(source={"rights": {"provider": "graph", "group_map": {}}})
+    assert wired.runner.run_job(job, "manual_rest").status == "success"
+    tuning = _tuning(wired, job)
+
+    record = tuning.create_sandbox(job, files=[], sample=10, chunking=None, ttl_seconds=600)
+    deadline = time.monotonic() + 10
+    while record["status"] == "building" and time.monotonic() < deadline:
+        time.sleep(0.02)
+        record = tuning.get_sandbox(record["id"])
+
+    assert record["status"] == "ready", record
+    assert record["rights"] == "none"
+    points = [
+        payload
+        for payload in wired.qdrant.payloads(record["collection"])
+        if "item_name" in payload
+    ]
+    assert {payload["item_name"] for payload in points} == {"Plan.docx", "Budget.pdf", "Old.pdf"}
+    assert all(payload["acl_users"] == [] and payload["acl_groups"] == [] for payload in points)
