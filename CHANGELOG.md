@@ -37,6 +37,13 @@ of 1.3 are used as they are; jobs of the existing source types keep their
   (`${connect:<account>}`) like the rclone sources, and the chunk preview
   and the sandbox read their cached files under the real names.
 
+### Fixed
+- The client certificate for the connection registry (`QI_CONNECT_CLIENT_CERT`,
+  `QI_CONNECT_CLIENT_KEY`) is presented again. With a CA file in
+  `QI_CONNECT_CA_FILE` the HTTP client dropped it, and a registry that demands
+  mutual TLS closed every connection (`the connection registry is not
+  reachable: ReadError`).
+
 ## [1.3.0] - 2026-12-20
 
 A feature release. The state database moves to schema version 6 (migrations
