@@ -14,46 +14,39 @@ based on merged pull requests; this file mirrors the published releases.
 
 ## [1.4.0] - 2026-12-20
 
-A feature release. The configuration, the job catalog and the state database
-of 1.3 are used as they are; jobs of the existing source types keep their
-`params_sha`.
+A feature release, the first after 1.1.3; the versions 1.2.0 and 1.3.0 were
+not released on their own and are part of it. The state database moves from
+schema version 2 to 6 (migrations 3 to 6, forward only); a 1.1 build refuses
+a database written by 1.4. Every applied migration is now recorded on its own,
+so a step is never skipped. A 1.1 catalog loads unchanged and keeps its
+`params_sha`, so the upgrade embeds nothing again. The first upsert run of a
+job with access fields writes its rights hash with one payload-only update per
+document. Every new option is off until configured.
 
 ### Added
-- SharePoint document libraries and OneDrive folders as sources
-  (`type: sharepoint`, `type: onedrive`), read through Microsoft Graph with a
-  certificate-signed app registration and GET requests only. Files are cached
-  by item id, so a rename or move is rewritten in place (`item_name`,
-  `item_path`, `web_url`) without downloading or embedding again; changes come
-  from the drive's delta query (#86).
-- `rights: {provider: graph, group_map}` maps item permissions, inherited ones
-  included, to `acl_users` and `acl_groups`, fail-closed; anonymous and
-  organisation-wide links grant nothing (#86).
-- IMAP mailbox folders as a source (`type: imap`, TLS or STARTTLS only),
-  incremental by UID and UIDVALIDITY, without changing flags. `document_date`
-  and `mail_folder` are written by default; the sender only with
-  `document_metadata: [author]`, switched in place without embedding
-  again (#87).
-- Both source types take credentials from papaia Connect
-  (`${connect:<account>}`) like the rclone sources, and the chunk preview
-  and the sandbox read their cached files under the real names.
-
-### Fixed
-- The client certificate for the connection registry (`QI_CONNECT_CLIENT_CERT`,
-  `QI_CONNECT_CLIENT_KEY`) is presented again. With a CA file in
-  `QI_CONNECT_CA_FILE` the HTTP client dropped it, and a registry that demands
-  mutual TLS closed every connection (`the connection registry is not
-  reachable: ReadError`).
-
-## [1.3.0] - 2026-12-20
-
-A feature release. The state database moves to schema version 6 (migrations
-4, 5 and 6); a 1.2 build refuses a database written by 1.3. Every applied
-migration is now recorded on its own, so a step is never skipped. A 1.2
-catalog loads unchanged and keeps its `params_sha`, `rights_sha` and rclone
-remote, so the upgrade embeds nothing again. Every new option is off until
-configured.
-
-### Added
+- Per-document rights: `target.acl_users` and `target.acl_groups` name the
+  persons and groups allowed to read a job's documents, job-wide, and
+  `target.acl_rules` per folder (the longest matching prefix wins). The fields
+  are written into every point and keyword-indexed. An upsert run compares a
+  rights hash per document and rewrites only the access fields in place,
+  without re-embedding; this also reaches documents indexed before and the
+  last good version of a document that can no longer be indexed (#82).
+- Optional extraction through docling-serve per job
+  (`extraction: {engine: docling, fallback: true}`, settings `QI_DOCLING_*`),
+  with Tika as the fallback. Converted markdown is chunked at headings and
+  blocks; a long table becomes groups of whole rows that repeat the header.
+  Every point carries `extraction` (`native`, `tika` or `docling`) (#82).
+- `chunking.max_chars` caps every chunk in characters. A chunk the embedding
+  endpoint rejects as too long is halved and embedded again (at most six
+  times); only a document whose pieces never fit becomes `failed_embed`, and
+  the run goes on (#82).
+- Every embedding request carries the header `x-papaia-data-class` with the
+  data class of the target collection, read from the `data_class` field of
+  its `_collection_meta` record: missing means `internal`, an unknown value
+  means `professional_secret`. A run logs its class at `INFO`. Rewriting the
+  meta record after a run keeps fields the ingester does not own, so a class
+  set by the managing side survives. The class is not written into the
+  points (#82).
 - Named sources: a top-level `sources:` list that jobs reference with
   `source: {ref, path?, label?}`; `GET /v1/sources` lists them with the
   origin of each credential and the jobs using them (#84).
@@ -62,8 +55,9 @@ configured.
   folders, their advanced permissions and shares at every run, read-only and
   fail-closed; `GET /v1/jobs/{id}/rights` shows the last result (#85).
 - Source credentials can reference a company account in papaia Connect with
-  `${connect:<account>}` (settings `QI_CONNECT_*`); the values reach rclone
-  through its process environment only (#83).
+  `${connect:<account>}` (settings `QI_CONNECT_*`, client certificate in
+  `QI_CONNECT_CLIENT_CERT` and `QI_CONNECT_CLIENT_KEY`); the values reach
+  rclone through its process environment only (#83).
 - `QI_OIDC_JWKS_URL` / `QI_OIDC_DISCOVERY_URL` for an internal JWKS address of
   the MCP token check (#96).
 - The documents API reports the extractor of each document (#94).
@@ -84,50 +78,35 @@ configured.
 - The MCP server declares every tool as a catalog operation, validates
   inputs against the declared schemas and offers `describe_access` and
   `check_access` (#62).
-
-## [1.2.0] - 2026-12-20
-
-A feature release. The state database moves to schema version 3; a 1.1 build
-refuses a database written by 1.2. Jobs without the new options keep their
-parameter hash, so the upgrade embeds nothing again. The first upsert run of a
-job with `acl_tags` writes its rights hash with one payload-only update per
-document.
-
-### Added
-- Per-document rights: `target.acl_users` and `target.acl_groups` name the
-  persons and groups allowed to read a job's documents, job-wide, and
-  `target.acl_rules` per folder (the longest matching prefix wins). The fields
-  are written into every point and keyword-indexed. An upsert run compares a
-  rights hash per document and rewrites only the access fields in place,
-  without re-embedding; this also reaches documents indexed before and the
-  last good version of a document that can no longer be indexed.
-- Optional extraction through docling-serve per job
-  (`extraction: {engine: docling, fallback: true}`, settings `QI_DOCLING_*`),
-  with Tika as the fallback. Converted markdown is chunked at headings and
-  blocks; a long table becomes groups of whole rows that repeat the header.
-  Every point carries `extraction` (`native`, `tika` or `docling`).
-- `chunking.max_chars` caps every chunk in characters. A chunk the embedding
-  endpoint rejects as too long is halved and embedded again (at most six
-  times); only a document whose pieces never fit becomes `failed_embed`, and
-  the run goes on.
-- Every embedding request carries the header `x-papaia-data-class` with the
-  data class of the target collection, read from the `data_class` field of
-  its `_collection_meta` record: missing means `internal`, an unknown value
-  means `professional_secret`. A run logs its class at `INFO`. Rewriting the
-  meta record after a run keeps fields the ingester does not own, so a class
-  set by the managing side survives. The class is not written into the
-  points.
+- SharePoint document libraries and OneDrive folders as sources
+  (`type: sharepoint`, `type: onedrive`), read through Microsoft Graph with a
+  certificate-signed app registration and GET requests only. Files are cached
+  by item id, so a rename or move is rewritten in place (`item_name`,
+  `item_path`, `web_url`) without downloading or embedding again; changes come
+  from the drive's delta query (#86).
+- `rights: {provider: graph, group_map}` maps item permissions, inherited ones
+  included, to `acl_users` and `acl_groups`, fail-closed; anonymous and
+  organisation-wide links grant nothing (#86).
+- IMAP mailbox folders as a source (`type: imap`, TLS or STARTTLS only),
+  incremental by UID and UIDVALIDITY, without changing flags. `document_date`
+  and `mail_folder` are written by default; the sender only with
+  `document_metadata: [author]`, switched in place without embedding
+  again (#87).
+- Both source types take credentials from papaia Connect
+  (`${connect:<account>}`) like the rclone sources, and the chunk preview
+  and the sandbox read their cached files under the real names.
+- Behind an egress proxy that only tunnels (`HTTPS_PROXY`, `NO_PROXY`),
+  sftp, ftp, smb and imap sources open a `CONNECT` tunnel themselves: rclone's
+  `http_proxy` for sftp and ftp, a loopback relay for smb, a tunnelled socket
+  with TLS end to end for imap. A refusal of the proxy fails the run with
+  `egress_refused: <reason> <host>:<port>: <step>`, and the tunnel sends
+  `X-Papaia-Correlation-Id` with the run id.
 
 ### Security
-- The image builds rclone 1.76.1 from its pinned source with Go 1.27.5 and
-  `golang.org/x/net` v0.64.0 (`docker/rclone-x-net.patch`), as 1.1.3 does.
-  The published rclone 1.76.0 carried `golang.org/x/net` v0.62.0
-  (CVE-2026-97044, CVE-2026-97047, HIGH) and Go 1.27.3; no rclone release
-  is built with v0.64.0 yet. The rclone license text is in the image at
-  `/usr/share/licenses/rclone/COPYING`.
-- The image raises `login.defs` and `passwd` to exactly 1:4.17.5-0+deb13u1
-  (CVE-2026-135901, CVE-2026-150246). Debian replaced the version pinned
-  before in its archive, so the image could no longer be built.
+- The image keeps the rclone build and the `login.defs` / `passwd` raise of
+  1.1.3: rclone 1.76.1 from its pinned source with Go 1.27.5 and
+  `golang.org/x/net` v0.64.0 (`docker/rclone-x-net.patch`), and shadow at
+  exactly 1:4.17.5-0+deb13u1 (CVE-2026-135901, CVE-2026-150246).
 
 ## [1.1.3] - 2026-12-16
 
@@ -430,9 +409,7 @@ First release.
   publication under `de.fidonis/qdrant-ingest`
 
 [Unreleased]: https://github.com/Fidonis/qdrant-ingest/compare/v1.4.0...main
-[1.4.0]: https://github.com/Fidonis/qdrant-ingest/compare/v1.3.0...v1.4.0
-[1.3.0]: https://github.com/Fidonis/qdrant-ingest/compare/v1.2.0...v1.3.0
-[1.2.0]: https://github.com/Fidonis/qdrant-ingest/compare/v1.1.3...v1.2.0
+[1.4.0]: https://github.com/Fidonis/qdrant-ingest/compare/v1.1.3...v1.4.0
 [1.1.3]: https://github.com/Fidonis/qdrant-ingest/compare/v1.1.2...v1.1.3
 [1.1.2]: https://github.com/Fidonis/qdrant-ingest/compare/v1.1.1...v1.1.2
 [1.1.1]: https://github.com/Fidonis/qdrant-ingest/compare/v1.1.0...v1.1.1
