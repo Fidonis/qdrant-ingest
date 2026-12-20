@@ -15,6 +15,7 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from catalog.connect import (
     CORRELATION_ID,
@@ -40,6 +41,7 @@ from catalog.schema import (
 from catalog.secrets import resolve_secret
 from config import Settings
 from sources.filters import rclone_filter_args
+from sources.tunnel import EgressRefusedError, Proxy, dialer_for, probe, proxy_for, relay
 
 _STDERR_TAIL_CHARS = 4000
 
@@ -55,6 +57,8 @@ class SyncResult:
     stderr_tail: str
     duration_seconds: float
     skipped: bool = False  # local sources have no sync step
+    # The egress proxy refused a connection of this sync (sources.tunnel).
+    refused: EgressRefusedError | None = None
 
 
 def obscure_with_binary(rclone_binary: str, value: str) -> str:
@@ -115,11 +119,17 @@ def build_remote(
     environ: Mapping[str, str],
     obscure: ObscureFn,
     secrets: SourceSecrets | None = None,
+    *,
+    http_proxy: str | None = None,
+    local_port: int | None = None,
 ) -> RemoteConfig:
     """The rclone configuration of a non-local source.
 
     ``secrets`` are the source's resolved secret fields; without them every
-    field is resolved from ``environ`` here.
+    field is resolved from ``environ`` here. ``http_proxy`` is the egress
+    proxy an sftp or ftp remote tunnels through; ``local_port`` the loopback
+    port of the relay an smb remote connects to instead of its host
+    (sources.tunnel).
     """
     label = source.label
     lines = [f"[{label}]"]
@@ -174,6 +184,8 @@ def build_remote(
         lines.append("type = sftp")
         lines.append(f"host = {source.host}")
         lines.append(f"port = {source.port}")
+        if http_proxy:
+            lines.append(f"http_proxy = {http_proxy}")
         put_user(source.user)
         if source.password:
             put_secret("pass", "password", obscure)
@@ -182,7 +194,11 @@ def build_remote(
         remote_path = source.path
     elif isinstance(source, SmbSource):
         lines.append("type = smb")
-        lines.append(f"host = {source.host}")
+        if local_port is not None:
+            lines.append("host = 127.0.0.1")
+            lines.append(f"port = {local_port}")
+        else:
+            lines.append(f"host = {source.host}")
         put_user(source.user)
         if source.password:
             put_secret("pass", "password", obscure)
@@ -192,6 +208,8 @@ def build_remote(
         lines.append("type = ftp")
         lines.append(f"host = {source.host}")
         lines.append(f"port = {source.port}")
+        if http_proxy:
+            lines.append(f"http_proxy = {http_proxy}")
         put_user(source.user)
         if source.password:
             put_secret("pass", "password", obscure)
@@ -381,16 +399,76 @@ def sync_job(
         correlation_id=CORRELATION_ID.get() or job.id,
         host=source_host(job.source),
     )
-    config = build_remote(job.source, env, obscure, secrets)
+    source = job.source
+    correlation = CORRELATION_ID.get() or job.id
+    targets = egress_targets(source)
+    host = targets[0][0] if targets else source_host(source)
+    proxy = proxy_for(host, env) if host else None
     conf_path = Path(settings.state_dir) / f"rclone-{job.id}.conf"
-    dest = Path(settings.cache_dir) / job.source.label
-    return execute_sync(
-        rclone_binary,
-        config.conf_text,
-        conf_path,
-        config.remote,
-        dest,
-        job,
-        timeout_seconds,
-        extra_env=config.env,
-    )
+    dest = Path(settings.cache_dir) / source.label
+    # smb knows no proxy: a loopback relay tunnels each of its connections.
+    dial = dialer_for(host, env, correlation) if isinstance(source, SmbSource) else None
+    with relay(dial, host, SMB_PORT) as running:
+        config = build_remote(
+            source,
+            env,
+            obscure,
+            secrets,
+            http_proxy=proxy.url if proxy and isinstance(source, SftpSource | FtpSource) else None,
+            local_port=running.port if running is not None else None,
+        )
+        result = execute_sync(
+            rclone_binary,
+            config.conf_text,
+            conf_path,
+            config.remote,
+            dest,
+            job,
+            timeout_seconds,
+            extra_env=config.env,
+        )
+    if not result.ok:
+        result.refused = (running.refused if running is not None else None) or _probe(
+            proxy, targets, correlation
+        )
+    return result
+
+
+SMB_PORT = 445
+
+
+def egress_targets(source: SourceConfig) -> list[tuple[str, int]]:
+    """The ``host:port`` pairs rclone connects to for ``source``, as far as they
+    are known before it runs: the ones the egress proxy has to allow."""
+    if isinstance(source, SftpSource | FtpSource):
+        return [(source.host.lower(), source.port)]
+    if isinstance(source, SmbSource):
+        return [(source.host.lower(), SMB_PORT)]
+    url = ""
+    if isinstance(source, WebdavSource | HttpSource):
+        url = source.url
+    elif isinstance(source, S3Source) and source.endpoint:
+        url = source.endpoint if "://" in source.endpoint else f"https://{source.endpoint}"
+    elif isinstance(source, AzureBlobSource) and source.account:
+        return [(f"{source.account}.blob.core.windows.net", 443)]
+    if not url:
+        return []
+    try:
+        parts = urlsplit(url)
+        port = parts.port or {"https": 443}.get(parts.scheme)
+    except ValueError:
+        return []
+    # Plain http is not tunnelled (the proxy carries https only); doctor names it.
+    if not parts.hostname or port is None or parts.scheme != "https":
+        return []
+    return [(parts.hostname.lower(), port)]
+
+
+def _probe(
+    proxy: Proxy | None, targets: list[tuple[str, int]], correlation: str
+) -> EgressRefusedError | None:
+    """After a failed sync: whether the egress proxy refuses one of the source's
+    hosts. rclone reports a refusal only as text; the proxy names the reason."""
+    if proxy is None or not targets:
+        return None
+    return probe(proxy, targets, correlation)

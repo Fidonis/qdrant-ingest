@@ -28,8 +28,10 @@ the form that option uses for other documents. Recipients are never written.
 import base64
 import contextlib
 import email.utils
+import functools
 import imaplib
 import re
+import socket
 import ssl
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import date, datetime, timedelta, timezone
@@ -37,6 +39,7 @@ from email.parser import BytesHeaderParser
 from email.policy import default as default_policy
 from typing import Any, Protocol
 
+from catalog.connect import CORRELATION_ID
 from catalog.schema import ImapSource, JobConfig
 from config import Settings
 from extract.metadata import normalize_date
@@ -54,6 +57,7 @@ from sources.native import (
     write_atomic,
     write_placeholder,
 )
+from sources.tunnel import Dial, EgressRefusedError, dialer_for
 
 _MAX_AUTHOR = 200
 _FETCH_BATCH = 500
@@ -167,6 +171,32 @@ def _literal(data: Iterable[Any]) -> bytes:
     raise SourceError("the server returned no message body")
 
 
+class _TunnelIMAP4(imaplib.IMAP4):
+    """IMAP over a socket from ``dial`` (a tunnel of the egress proxy)."""
+
+    def __init__(self, host: str, port: int, timeout: float, dial: Dial) -> None:
+        self._dial = dial
+        super().__init__(host, port, timeout=timeout)
+
+    def _create_socket(self, timeout: float | None) -> socket.socket:
+        return self._dial(self.host, self.port, timeout)
+
+
+class _TunnelIMAP4_SSL(imaplib.IMAP4_SSL):  # noqa: N801 - mirrors imaplib's name
+    """IMAP over TLS inside a tunnel; the certificate is checked against ``host``."""
+
+    def __init__(
+        self, host: str, port: int, ssl_context: ssl.SSLContext, timeout: float, dial: Dial
+    ) -> None:
+        self._dial = dial
+        super().__init__(host, port, ssl_context=ssl_context, timeout=timeout)
+
+    def _create_socket(self, timeout: float | None) -> socket.socket:
+        sock = self._dial(self.host, self.port, timeout)
+        context: ssl.SSLContext = self.ssl_context
+        return context.wrap_socket(sock, server_hostname=self.host)
+
+
 class ImaplibSession:
     """:class:`ImapSession` over the standard library's ``imaplib``."""
 
@@ -174,23 +204,33 @@ class ImaplibSession:
         self._conn = conn
 
     @classmethod
-    def connect(cls, source: ImapSource, password: str) -> "ImaplibSession":
+    def connect(
+        cls, source: ImapSource, password: str, dial: Dial | None = None
+    ) -> "ImaplibSession":
+        """Log in; through the egress proxy when ``dial`` is given (sources.tunnel)."""
         context = ssl.create_default_context()
         port = source.effective_port
+        timeout = source.timeout_seconds
         try:
             conn: imaplib.IMAP4
             if source.security == "tls":
-                conn = imaplib.IMAP4_SSL(
-                    source.host, port, ssl_context=context, timeout=source.timeout_seconds
-                )
+                if dial is not None:
+                    conn = _TunnelIMAP4_SSL(source.host, port, context, timeout, dial)
+                else:
+                    conn = imaplib.IMAP4_SSL(
+                        source.host, port, ssl_context=context, timeout=timeout
+                    )
             else:
-                conn = imaplib.IMAP4(source.host, port, timeout=source.timeout_seconds)
+                if dial is not None:
+                    conn = _TunnelIMAP4(source.host, port, timeout, dial)
+                else:
+                    conn = imaplib.IMAP4(source.host, port, timeout=timeout)
                 if "STARTTLS" not in conn.capabilities:
                     conn.shutdown()
                     raise SourceError("the server does not offer STARTTLS; refusing to log in")
                 conn.starttls(ssl_context=context)
             conn.login(source.user, password)
-        except SourceError:
+        except (SourceError, EgressRefusedError):
             raise
         except (imaplib.IMAP4.error, OSError) as exc:
             raise SourceError(f"login to {source.host}:{port} failed: {_reason(exc)}") from None
@@ -295,7 +335,10 @@ def sync_imap(
 ) -> list[str]:
     """Bring the job's cache directory up to date with the mailbox; returns warnings."""
     password = resolve_source_secret(source, "password", environ, registry_values)
-    factory = session_factory or ImaplibSession.connect
+    factory = session_factory or functools.partial(
+        ImaplibSession.connect,
+        dial=dialer_for(source.host, environ, CORRELATION_ID.get() or job.id),
+    )
     session = factory(source, password)
     try:
         return _sync(session, job, source, settings)

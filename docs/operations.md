@@ -293,10 +293,35 @@ a release forces a clean re-embedding on the next run.
 | **A stored secret cannot be decrypted** | the jobs that reference it are not valid (`the stored secret 'X' cannot be decrypted`), `/health` is `degraded` and names `secrets.yaml`. Usually `QI_CONNECTIONS_SECRET` changed; store the secret again |
 | **`jobs.yaml` edited badly** | the previous registry keeps serving; errors under `GET /v1/config` and `/health.config_error` |
 | **Job renamed** | its old points become orphans, are detected at reload, listed under `GET /v1/orphans`, and cleaned with `DELETE /v1/orphans/{job_id}?confirm=true` |
+| **The egress proxy refuses a source** | with `HTTPS_PROXY` set (see [Behind an egress proxy](#behind-an-egress-proxy)) a 403 of the proxy fails the sync with its own error code: `egress_refused: <reason> <host>:<port>: <step>`, where `<reason>` is the proxy's `X-Papaia-Error` (`not_allowed`, `blocked_address`, `protected_host`, `unresolvable`) and `<step>` names what the operator does. **Nothing is deleted** |
 | **Microsoft Graph or IMAP refuses or is unreachable** | the sync fails like an rclone sync: `status=failed`, the reason in `sync_stderr_tail` (never a credential), **nothing is deleted** |
 | **Delta link expired (HTTP 410)** | the drive is listed in full; unchanged files are not downloaded again |
 | **UIDVALIDITY changed** | the folder is read again in full; the old mails' points are deleted as vanished, subject to `max_delete_ratio` |
 | **Qdrant unreachable at startup** | the API stays up in `degraded` state so operators can read configuration and history; jobs fail with a clear message rather than crash-looping |
+
+## Behind an egress proxy
+
+With `HTTPS_PROXY` (or `https_proxy`) set, every connection to a source goes
+through that proxy as an HTTP `CONNECT` tunnel, except for the hosts in
+`NO_PROXY` (names, `.domain` suffixes, addresses and CIDR ranges). A proxy that
+only tunnels, such as papaia's egress proxy, is enough for every source type
+except plain `http`:
+
+| Source | How it passes the proxy |
+|---|---|
+| `webdav`, `s3`, `azureblob`, `gdrive`, `http` over https | rclone's HTTP client reads `HTTPS_PROXY` |
+| `sharepoint`, `onedrive` | the Graph client reads `HTTPS_PROXY` |
+| `sftp`, `ftp` | the remote gets rclone's `http_proxy` option, set to the proxy |
+| `smb` | rclone's smb backend has no proxy option: for the duration of the sync the ingester listens on a loopback port and opens one tunnel to the share's `host:445` per connection rclone makes there |
+| `imap` | the session's socket is a tunnel to `host:port`; TLS or STARTTLS runs end to end inside it and the server's certificate is checked against `host` as without a proxy |
+
+The proxy decides each tunnel by `host:port`, so its allow list needs the
+source's host and port (`ftp` in passive mode also its data ports: the server
+announces them, and they are opened through the proxy as well). When the proxy
+refuses a tunnel (403), the run fails with `egress_refused` and the proxy's
+reason; for sources rclone reads, the ingester asks the proxy once more for the
+source's host after the failed sync, since rclone reports a refusal only as
+text.
 
 ## Microsoft 365 and IMAP sources
 

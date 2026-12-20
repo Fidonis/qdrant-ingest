@@ -40,6 +40,7 @@ from catalog.schema import (
 from catalog.secrets import SecretResolutionError, resolve_secret
 from config import Settings
 from sources.rclone import SyncResult
+from sources.tunnel import EgressRefusedError
 
 NativeSource = SharepointSource | OnedriveSource | ImapSource
 
@@ -254,6 +255,14 @@ def sync_native(
             warnings = sync_imap(job, source, settings, environ, **kwargs)
         else:
             raise SourceError(f"{source.type} is not a native source")
+    except EgressRefusedError as exc:
+        return SyncResult(
+            ok=False,
+            returncode=1,
+            stderr_tail=f"{source.type}: {exc}",
+            duration_seconds=time.monotonic() - started,
+            refused=exc,
+        )
     except SourceError as exc:
         return SyncResult(
             ok=False,

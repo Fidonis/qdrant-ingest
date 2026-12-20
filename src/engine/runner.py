@@ -260,7 +260,11 @@ class JobRunner:
                 run.sync_stderr_tail = sync_result.stderr_tail
             if not sync_result.ok:
                 run.status = "failed"
-                run.error = f"sync failed with exit code {sync_result.returncode}"
+                run.error = (
+                    sync_result.refused.run_error()
+                    if sync_result.refused is not None
+                    else f"sync failed with exit code {sync_result.returncode}"
+                )
                 self._state.add_event(run.run_id, "error", run.error, source="sync")
                 return
             progress.phase("scanning")
