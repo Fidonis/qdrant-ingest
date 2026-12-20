@@ -203,3 +203,115 @@ def test_the_settings_build_the_client_only_when_complete() -> None:
         )
     )
     assert isinstance(built, ConnectHttpRegistry)
+
+
+def _issue(tmp_path, name: str, *, ca=None, client: bool = False):
+    """A key and certificate in PEM files: the CA when `ca` is None, else signed by it."""
+    import datetime
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)])
+    issuer_name, issuer_key = (subject, key) if ca is None else (ca[0].subject, ca[1])
+    now = datetime.datetime.now(datetime.UTC)
+    builder = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(issuer_name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(minutes=1))
+        .not_valid_after(now + datetime.timedelta(hours=1))
+    )
+    # Strict verification (Python 3.13+) wants both key identifiers.
+    builder = builder.add_extension(
+        x509.SubjectKeyIdentifier.from_public_key(key.public_key()), False
+    ).add_extension(
+        x509.AuthorityKeyIdentifier.from_issuer_public_key(issuer_key.public_key()), False
+    )
+    if ca is None:
+        builder = builder.add_extension(
+            x509.BasicConstraints(ca=True, path_length=None), True
+        ).add_extension(
+            x509.KeyUsage(
+                digital_signature=True,
+                content_commitment=False,
+                key_encipherment=False,
+                data_encipherment=False,
+                key_agreement=False,
+                key_cert_sign=True,
+                crl_sign=True,
+                encipher_only=False,
+                decipher_only=False,
+            ),
+            True,
+        )
+    elif client:
+        builder = builder.add_extension(
+            x509.ExtendedKeyUsage([ExtendedKeyUsageOID.CLIENT_AUTH]), False
+        )
+    else:
+        builder = builder.add_extension(
+            x509.SubjectAlternativeName([x509.DNSName("localhost")]), False
+        ).add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), False)
+    cert = builder.sign(issuer_key, hashes.SHA256())
+    crt, pem_key = tmp_path / f"{name}.crt", tmp_path / f"{name}.key"
+    crt.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    pem_key.write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    return cert, key, str(crt), str(pem_key)
+
+
+def test_the_client_certificate_reaches_a_registry_that_demands_it(tmp_path):
+    """httpx drops `cert` once `verify` names a CA file; the registry then closes the
+    connection. The context carries both, so the handshake presents the certificate."""
+    import socket
+    import ssl
+    import threading
+
+    from catalog.connect_http import tls_context
+
+    ca_cert, ca_key, ca_file, _ = _issue(tmp_path, "ca")
+    _, _, server_crt, server_key = _issue(tmp_path, "server", ca=(ca_cert, ca_key))
+    _, _, client_crt, client_key = _issue(tmp_path, "client", ca=(ca_cert, ca_key), client=True)
+
+    server_ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH, cafile=ca_file)
+    server_ctx.load_cert_chain(server_crt, server_key)
+    server_ctx.verify_mode = ssl.CERT_REQUIRED
+    listener = socket.create_server(("127.0.0.1", 0))
+    port = listener.getsockname()[1]
+    seen: list[str] = []
+
+    def serve() -> None:
+        conn, _ = listener.accept()
+        with server_ctx.wrap_socket(conn, server_side=True) as tls:
+            peer = tls.getpeercert() or {}
+            seen.append(dict(x[0] for x in peer.get("subject", ())).get("commonName", ""))
+            tls.recv(4096)
+            tls.sendall(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    with httpx.Client(verify=tls_context(ca_file, (client_crt, client_key)), trust_env=False) as c:
+        response = c.get(f"https://localhost:{port}/healthz")
+    thread.join(5)
+    listener.close()
+    assert response.status_code == 200
+    assert seen == ["client"]
+
+
+def test_without_a_client_certificate_the_setting_stays_as_given():
+    from catalog.connect_http import tls_context
+
+    assert tls_context(True) is True
+    assert tls_context(False) is False
+    with pytest.raises(ValueError):
+        tls_context(False, ("a.crt", "a.key"))
