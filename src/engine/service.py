@@ -442,7 +442,7 @@ class JobEngine:
             alias = "pass" if field_name == "password" else field_name
             if source.get(alias) is not None:
                 source[alias] = "***"
-        # Fields added after 1.2 stay out while they hold their default, so a
+        # Fields added in 1.4 stay out while they hold their default, so a
         # client that compares or saves the detail sees what it saw before.
         if isinstance(job.source, WebdavSource):
             if source.get("rights") is None:

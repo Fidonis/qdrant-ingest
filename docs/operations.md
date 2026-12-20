@@ -602,7 +602,7 @@ degraded on that basis.
    `failed_extract`, `failed_embed` or `pending_review`, with the last error,
    the quality flag (`quality`, see [curation.md](curation.md)) and `extraction`,
    the extractor that read it (`native`, `tika`, `docling`; `null` for documents
-   last indexed by a release before 1.3). `status=` filters,
+   last indexed by a release before 1.4). `status=` filters,
    `q=` searches the path, `run_id=` lists what one run touched (a file the run
    found unchanged is not touched and is not listed).
 5. `GET /v1/jobs/{id}/rights` — for a job whose source derives its rights
