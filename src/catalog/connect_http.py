@@ -16,6 +16,7 @@ import binascii
 import json
 import re
 import secrets
+import ssl
 import threading
 import time
 from collections.abc import Callable
@@ -95,6 +96,26 @@ def open_sealed(
     return claims
 
 
+def tls_context(verify: bool | str, cert: tuple[str, str] | None = None) -> bool | ssl.SSLContext:
+    """The TLS setting of a client: a CA file and a client certificate as one context.
+
+    httpx ignores ``cert`` once ``verify`` names a CA file, so the registry never saw the
+    ingester's client certificate and closed every connection. Both go into one context.
+    """
+    if cert is None and not isinstance(verify, str):
+        return verify
+    if verify is False:
+        raise ValueError("a client certificate needs a verified connection")
+    context = (
+        ssl.create_default_context(cafile=verify)
+        if isinstance(verify, str)
+        else ssl.create_default_context()
+    )
+    if cert is not None:
+        context.load_cert_chain(*cert)
+    return context
+
+
 class ClientCredentialsToken:
     """A token of the service account from the identity provider, renewed before it ends."""
 
@@ -114,7 +135,9 @@ class ClientCredentialsToken:
             "client_id": client_id,
             "client_secret": client_secret,
         }
-        self._client = httpx.Client(timeout=timeout, verify=verify, transport=transport)
+        self._client = httpx.Client(
+            timeout=timeout, verify=tls_context(verify), transport=transport
+        )
         self._lock = threading.Lock()
         self._token: str | None = None
         self._until = 0.0
@@ -160,7 +183,7 @@ class ConnectHttpRegistry:
         self._service = service
         self._owner = SERVICE_OWNER + service_account
         self._client = httpx.Client(
-            timeout=timeout, verify=verify, cert=cert, transport=transport
+            timeout=timeout, verify=tls_context(verify, cert), transport=transport
         )
 
     def fetch(self, account: str, *, correlation_id: str) -> RegistryCredential:
