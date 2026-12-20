@@ -561,7 +561,7 @@ container is never restart-looped by its own healthcheck. Read the body:
 ```json
 {
   "status": "degraded",
-  "version": "1.1.3",
+  "version": "1.4.0",
   "jobs_loaded": 0,
   "config_error": "jobs_file: jobs.yaml not found",
   "deps": {"qdrant": true, "embeddings": true, "tika": false},
