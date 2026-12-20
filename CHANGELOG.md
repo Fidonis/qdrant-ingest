@@ -30,7 +30,7 @@ document. Every new option is off until configured.
   are written into every point and keyword-indexed. An upsert run compares a
   rights hash per document and rewrites only the access fields in place,
   without re-embedding; this also reaches documents indexed before and the
-  last good version of a document that can no longer be indexed (#82).
+  last good version of a document that can no longer be indexed (#64).
 - Optional extraction through docling-serve per job
   (`extraction: {engine: docling, fallback: true}`, settings `QI_DOCLING_*`),
   with Tika as the fallback. Converted markdown is chunked at headings and
