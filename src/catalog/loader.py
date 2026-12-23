@@ -20,12 +20,16 @@ import yaml
 from apscheduler.triggers.cron import CronTrigger
 from pydantic import ValidationError
 
+from catalog.connect import connect_account, is_connect_ref
+from catalog.named_sources import NamedSource, parse_named_sources, resolve_source_ref
 from catalog.schema import JobConfig, LocalSource
 from catalog.secrets import explain_missing
 from config import Settings
 
 # Sections of `defaults:` that are mixed under every job (job keys win).
-_DEFAULTS_SECTIONS = frozenset({"embedding", "chunking", "filters", "schedule", "safety"})
+_DEFAULTS_SECTIONS = frozenset(
+    {"embedding", "chunking", "extraction", "filters", "schedule", "safety"}
+)
 
 
 @dataclass(frozen=True)
@@ -45,6 +49,8 @@ class LoadResult:
     jobs: list[JobConfig] = field(default_factory=list)
     errors: list[CatalogIssue] = field(default_factory=list)
     checksum: str | None = None
+    # Named sources that validated, by name (see catalog.named_sources).
+    sources: dict[str, NamedSource] = field(default_factory=dict)
     loaded_at: datetime = field(default_factory=lambda: datetime.now(tz=UTC))
 
     @property
@@ -90,9 +96,23 @@ def _validate_schedule(job: JobConfig) -> list[CatalogIssue]:
     return []
 
 
-def _validate_secrets(job: JobConfig, environ: Mapping[str, str]) -> list[CatalogIssue]:
+def _validate_secrets(
+    job: JobConfig, environ: Mapping[str, str], registry_configured: bool | None
+) -> list[CatalogIssue]:
     issues = []
     for field_name, env_name in job.source.secret_env_names().items():
+        if is_connect_ref(env_name):
+            # Fetched per run; what can be checked now is that a registry exists.
+            if registry_configured is False:
+                issues.append(
+                    CatalogIssue(
+                        job.id,
+                        f"source.{field_name}",
+                        f"references registry account '{connect_account(env_name)}', "
+                        "but no connection registry is configured",
+                    )
+                )
+            continue
         if not environ.get(env_name):
             issues.append(
                 CatalogIssue(
@@ -159,6 +179,15 @@ def _validate_local_path(job: JobConfig, settings: Settings) -> list[CatalogIssu
                 f"local source paths must live under '{mount}' (got '{job.source.path}')",
             )
         ]
+    return []
+
+
+DOCLING_NOT_CONFIGURED = "extraction.engine is docling but QI_DOCLING_URL is not set"
+
+
+def _validate_extraction(job: JobConfig, settings: Settings) -> list[CatalogIssue]:
+    if job.extraction.engine == "docling" and not settings.docling_url.strip():
+        return [CatalogIssue(job.id, "extraction.engine", DOCLING_NOT_CONFIGURED)]
     return []
 
 
@@ -244,6 +273,25 @@ def _cross_job_issues(jobs: list[JobConfig], settings: Settings) -> list[Catalog
         elif previous is None:
             connection_by_collection[job.target.collection] = (connection, job.id)
 
+    # Hybrid retrieval is a property of the collection (its sparse vector is
+    # declared when it is created), so its jobs must agree on it.
+    hybrid_by_collection: dict[str, tuple[bool, str]] = {}
+    for job in enabled:
+        hybrid = job.target.hybrid
+        previous_hybrid = hybrid_by_collection.get(job.target.collection)
+        if previous_hybrid is not None and previous_hybrid[0] != hybrid:
+            issues.append(
+                CatalogIssue(
+                    job.id,
+                    "target.hybrid",
+                    f"collection '{job.target.collection}' is served with hybrid: "
+                    f"{str(previous_hybrid[0]).lower()} by job '{previous_hybrid[1]}'; "
+                    "every job of a collection must set the same value",
+                )
+            )
+        elif previous_hybrid is None:
+            hybrid_by_collection[job.target.collection] = (hybrid, job.id)
+
     return issues
 
 
@@ -253,6 +301,7 @@ def load_catalog(
     environ: Mapping[str, str] | None = None,
     *,
     known_connections: set[str] | None = None,
+    registry_configured: bool | None = None,
 ) -> LoadResult:
     """Parse ``jobs.yaml`` and return jobs plus every validation problem.
 
@@ -260,6 +309,8 @@ def load_catalog(
     ``connections.yaml``. When given, every job's ``target.connection`` is
     checked against it; when ``None`` that check is skipped (a unit-test
     convenience -- the engine always passes the real set).
+    ``registry_configured`` works the same way for ``${connect:...}``
+    references: ``False`` makes each of them a load error.
     """
     env = os.environ if environ is None else environ
     file_path = Path(path)
@@ -275,7 +326,9 @@ def load_catalog(
         result.errors.append(CatalogIssue(None, "jobs_file", f"unreadable: {exc}"))
         return result
 
-    return _validate_document(result, raw_bytes, settings, env, known_connections)
+    return _validate_document(
+        result, raw_bytes, settings, env, known_connections, registry_configured
+    )
 
 
 def load_catalog_bytes(
@@ -284,6 +337,7 @@ def load_catalog_bytes(
     environ: Mapping[str, str] | None = None,
     *,
     known_connections: set[str] | None = None,
+    registry_configured: bool | None = None,
     path: str = "<candidate>",
 ) -> LoadResult:
     """Validate catalog text that is not on disk, exactly as :func:`load_catalog` would.
@@ -294,7 +348,7 @@ def load_catalog_bytes(
     env = os.environ if environ is None else environ
     raw_bytes = raw.encode("utf-8") if isinstance(raw, str) else raw
     return _validate_document(
-        LoadResult(path=path), raw_bytes, settings, env, known_connections
+        LoadResult(path=path), raw_bytes, settings, env, known_connections, registry_configured
     )
 
 
@@ -304,6 +358,7 @@ def _validate_document(
     settings: Settings,
     env: Mapping[str, str],
     known_connections: set[str] | None,
+    registry_configured: bool | None = None,
 ) -> LoadResult:
     result.checksum = hashlib.sha256(raw_bytes).hexdigest()
 
@@ -340,6 +395,10 @@ def _validate_document(
             )
         )
 
+    named, source_issues = parse_named_sources(document.get("sources"))
+    result.sources = named
+    result.errors.extend(CatalogIssue(None, issue.field, issue.message) for issue in source_issues)
+
     raw_jobs = document.get("jobs") or []
     if not isinstance(raw_jobs, list):
         result.errors.append(CatalogIssue(None, "jobs", "jobs must be a list"))
@@ -351,6 +410,13 @@ def _validate_document(
             continue
         job_id = raw_job.get("id") if isinstance(raw_job.get("id"), str) else None
         known_defaults = {key: defaults[key] for key in defaults if key in _DEFAULTS_SECTIONS}
+        raw_job, ref_issues = resolve_source_ref(raw_job, named)
+        if ref_issues:
+            result.errors.extend(
+                CatalogIssue(job_id or f"jobs[{index}]", issue.field, issue.message)
+                for issue in ref_issues
+            )
+            continue
         merged = _deep_merge(known_defaults, raw_job)
         try:
             job = JobConfig.model_validate(merged)
@@ -358,8 +424,9 @@ def _validate_document(
             result.errors.extend(_issue_from_validation_error(job_id or f"jobs[{index}]", exc))
             continue
         result.errors.extend(_validate_schedule(job))
-        result.errors.extend(_validate_secrets(job, env))
+        result.errors.extend(_validate_secrets(job, env, registry_configured))
         result.errors.extend(_validate_local_path(job, settings))
+        result.errors.extend(_validate_extraction(job, settings))
         result.errors.extend(_validate_embedding_model(job))
         result.errors.extend(_validate_connection_ref(job, known_connections))
         result.jobs.append(job)

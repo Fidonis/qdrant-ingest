@@ -62,7 +62,13 @@ class FakeQdrant:
         #          "indexes": set[str]}
         self.collections: dict[str, dict[str, Any]] = {}
         self.upsert_calls = 0
+        self.set_payload_calls = 0
         self.raise_on_get_collections: Exception | None = None
+        # What info() reports; hybrid collections need the built-in BM25 model.
+        self.version = "1.18.1"
+
+    def info(self) -> SimpleNamespace:
+        return SimpleNamespace(title="qdrant - vector search engine", version=self.version)
 
     # ── collection lifecycle ─────────────────────────────────────────────────
 
@@ -75,9 +81,15 @@ class FakeQdrant:
             collections=[SimpleNamespace(name=name) for name in self.collections]
         )
 
-    def create_collection(self, collection_name: str, vectors_config: VectorParams) -> None:
+    def create_collection(
+        self,
+        collection_name: str,
+        vectors_config: VectorParams,
+        sparse_vectors_config: dict[str, Any] | None = None,
+    ) -> None:
         self.collections[collection_name] = {
             "dim": int(vectors_config.size),
+            "sparse": dict(sparse_vectors_config) if sparse_vectors_config else None,
             "points": {},
             "indexes": set(),
         }
@@ -90,7 +102,8 @@ class FakeQdrant:
         return SimpleNamespace(
             config=SimpleNamespace(
                 params=SimpleNamespace(
-                    vectors=VectorParams(size=record["dim"], distance=Distance.COSINE)
+                    vectors=VectorParams(size=record["dim"], distance=Distance.COSINE),
+                    sparse_vectors=record.get("sparse"),
                 )
             ),
             payload_schema={field: "keyword" for field in record["indexes"]},
@@ -109,10 +122,25 @@ class FakeQdrant:
 
     def upsert(self, collection_name: str, points: list[Any], wait: bool = True) -> None:
         self.upsert_calls += 1
-        store = self.collections[collection_name]["points"]
+        record = self.collections[collection_name]
+        store = record["points"]
         for point in points:
+            vector = point.vector
+            sparse: dict[str, Any] = {}
+            if isinstance(vector, dict):
+                # Named vectors, as a hybrid collection takes them: the dense one
+                # under "" and sparse ones by name. A name the collection does not
+                # declare is refused, as the real server does.
+                for name, value in vector.items():
+                    if name == "":
+                        continue
+                    if not record.get("sparse") or name not in record["sparse"]:
+                        raise ValueError(f"Not existing vector name error: {name}")
+                    sparse[name] = value
+                vector = vector[""]
             store[str(point.id)] = {
-                "vector": list(point.vector),
+                "vector": list(vector),
+                "sparse": sparse,
                 "payload": dict(point.payload or {}),
             }
 
@@ -126,6 +154,29 @@ class FakeQdrant:
         ]
         for point_id in doomed:
             del store[point_id]
+
+    def set_payload(
+        self, collection_name: str, payload: dict[str, Any], points: Any, wait: bool = True
+    ) -> None:
+        self.set_payload_calls += 1
+        for record in self._selected(collection_name, points):
+            record["payload"].update(payload)
+
+    def delete_payload(
+        self, collection_name: str, keys: list[str], points: Any, wait: bool = True
+    ) -> None:
+        self.set_payload_calls += 1
+        for record in self._selected(collection_name, points):
+            for key in keys:
+                record["payload"].pop(key, None)
+
+    def _selected(self, collection_name: str, points: Any) -> list[dict[str, Any]]:
+        store = self.collections[collection_name]["points"]
+        return [
+            record
+            for record in store.values()
+            if filter_matches(points.filter, record["payload"])
+        ]
 
     def retrieve(
         self, collection_name: str, ids: list[Any], with_payload: bool = True

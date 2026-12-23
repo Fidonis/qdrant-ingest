@@ -10,6 +10,9 @@ DocumentStatus = Literal[
     "skipped_unsupported",
     "failed_extract",
     "failed_embed",
+    # Extracted, not indexed: the job reviews new documents and this one is not
+    # approved yet (see engine.runner).
+    "pending_review",
 ]
 
 DOCUMENT_STATUSES: tuple[str, ...] = get_args(DocumentStatus)
@@ -47,6 +50,11 @@ class DocumentRow:
     media_type: str | None = None
     chunk_count: int = 0
     last_error: str | None = None
+    # Hash of the access fields last written for this document; None: none.
+    rights_sha: str | None = None
+    # The extractor that produced the text (native, tika, docling); None for rows
+    # written before it was recorded and for rows that never reached an extractor.
+    extraction: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)

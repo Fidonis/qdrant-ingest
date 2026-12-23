@@ -1,22 +1,31 @@
 name: License check
 
-# Two responsibilities:
-#   1. Generate THIRD_PARTY_LICENSES.md from the locked dependency set on
-#      every push to main and propose a PR if it has drifted.
-#   2. Fail any pull request that introduces a direct or transitive
+# Two responsibilities, both read-only (the workflow never writes to the
+# repository):
+#   1. Fail any pull request that introduces a direct or transitive runtime
 #      dependency under a copyleft license (GPL / LGPL / AGPL / OSL /
 #      EUPL / SSPL).
+#   2. Fail any pull request whose THIRD_PARTY_LICENSES.md differs from the
+#      list scripts/third-party-licenses.sh generates from the runtime
+#      dependencies locked in src/uv.lock. The pull request that changes the
+#      dependencies refreshes the file; the script's header names the commands.
+#
+# uv and pip-licenses are pinned, so the list changes only when the
+# dependencies change.
 
 on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+    branches: [main, 'releases/**']
   workflow_dispatch:
 
 permissions:
-  contents: write
-  pull-requests: write
+  contents: read
+
+env:
+  UV_VERSION: "0.13.6"
+  PIP_LICENSES_VERSION: "5.5.5"
 
 jobs:
   copyleft-check:
@@ -32,24 +41,24 @@ jobs:
           python-version: '3.12'
 
       - name: Install uv
-        run: pip install uv
+        run: pip install "uv==${UV_VERSION}"
 
-      - name: Install src dependencies into a venv
+      - name: Install the runtime dependencies into a venv
         working-directory: src
-        run: uv sync --frozen
+        run: uv sync --frozen --no-dev
 
       - name: Install pip-licenses
         working-directory: src
-        run: uv pip install pip-licenses
+        run: uv pip install "pip-licenses==${PIP_LICENSES_VERSION}"
 
       - name: Scan for copyleft licenses
         working-directory: src
         run: |
           set -euo pipefail
-          # Categories we refuse: GPL / LGPL / AGPL / OSL / EUPL / SSPL.
+          # Refused categories: GPL / LGPL / AGPL / OSL / EUPL / SSPL.
           # MPL alone is allowed; if it ever needs to be tightened, add it
           # to the regex and update CONTRIBUTING.md accordingly.
-          uv run pip-licenses --format=json > /tmp/licenses.json
+          uv run --no-sync pip-licenses --format=json > /tmp/licenses.json
           python - <<'PY'
           import json, re, sys
           with open("/tmp/licenses.json") as f:
@@ -75,15 +84,12 @@ jobs:
           PY
 
   third-party-licenses:
-    name: Refresh THIRD_PARTY_LICENSES.md
+    name: THIRD_PARTY_LICENSES.md is current
     needs: copyleft-check
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
@@ -91,55 +97,22 @@ jobs:
           python-version: '3.12'
 
       - name: Install uv
-        run: pip install uv
+        run: pip install "uv==${UV_VERSION}"
 
-      - name: Install src dependencies into a venv
+      - name: Install the runtime dependencies into a venv
         working-directory: src
-        run: uv sync --frozen
+        run: uv sync --frozen --no-dev
 
       - name: Install pip-licenses
         working-directory: src
-        run: uv pip install pip-licenses
+        run: uv pip install "pip-licenses==${PIP_LICENSES_VERSION}"
 
-      - name: Generate THIRD_PARTY_LICENSES.md
-        working-directory: src
+      - name: Compare with the generated list
         run: |
           set -euo pipefail
-          {
-            cat <<'HEADER'
-          # Third-party licenses
-
-          This file is generated automatically by
-          [`.github/workflows/license-check.yml`](.github/workflows/license-check.yml)
-          on every push to `main`. Do not edit it by hand — the next CI run
-          will overwrite manual changes.
-
-          Beyond the Python dependencies listed below, the container image
-          bundles the statically linked [rclone](https://rclone.org/) binary
-          (MIT License), and the service talks to an
-          [Apache Tika](https://tika.apache.org/) server (Apache License 2.0)
-          that runs as a separate container image and is not vendored here.
-
-          The list below covers the runtime Python dependencies bundled with
-          the `src/` service. Development-only dependencies are excluded.
-
-          HEADER
-            uv run pip-licenses \
-                --format=markdown \
-                --with-urls --with-authors
-          } > ../THIRD_PARTY_LICENSES.md.new
-
-      - name: Commit if changed
-        run: |
-          set -euo pipefail
-          if ! diff -q THIRD_PARTY_LICENSES.md THIRD_PARTY_LICENSES.md.new >/dev/null 2>&1; then
-            mv THIRD_PARTY_LICENSES.md.new THIRD_PARTY_LICENSES.md
-            git config user.name  "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add THIRD_PARTY_LICENSES.md
-            git commit -m "chore(licenses): refresh THIRD_PARTY_LICENSES.md"
-            git push
-          else
-            echo "THIRD_PARTY_LICENSES.md unchanged."
-            rm THIRD_PARTY_LICENSES.md.new
+          scripts/third-party-licenses.sh > "$RUNNER_TEMP/THIRD_PARTY_LICENSES.md"
+          if ! diff -u THIRD_PARTY_LICENSES.md "$RUNNER_TEMP/THIRD_PARTY_LICENSES.md"; then
+            echo "::error file=THIRD_PARTY_LICENSES.md::THIRD_PARTY_LICENSES.md differs from the locked runtime dependencies. Regenerate it with scripts/third-party-licenses.sh (commands in its header) and commit the result."
+            exit 1
           fi
+          echo "THIRD_PARTY_LICENSES.md matches the locked runtime dependencies."
