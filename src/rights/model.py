@@ -261,10 +261,14 @@ def derive_rights(
     interesting |= {share.path for share in share_list if _is_at_or_below(share.path, root)}
 
     def grant_at(path: str) -> Grant:
-        folder = next(
-            (folder for mount, folder in mounts.items() if _is_at_or_below(path, mount) and mount),
-            None,
+        # Group folders can be mounted inside one another; the innermost one holds
+        # the path and is evaluated on its own.
+        mount = max(
+            (mount for mount in mounts if mount and _is_at_or_below(path, mount)),
+            key=len,
+            default=None,
         )
+        folder = mounts[mount] if mount is not None else None
         users: set[str] = set()
         nc_groups: set[str] = set()
         idp_groups: set[str] = set()
@@ -275,6 +279,10 @@ def derive_rights(
             idp_groups |= set(base.groups)
         for share in share_list:
             if not share.permissions & READ or not _is_at_or_below(path, share.path):
+                continue
+            # A mounted group folder is a storage of its own: a share of a folder
+            # above its mount point does not carry its contents.
+            if mount is not None and not _is_at_or_below(share.path, mount):
                 continue
             if share.share_type == SHARE_USER:
                 users.add(share.share_with)

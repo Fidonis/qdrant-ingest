@@ -12,7 +12,7 @@ based on merged pull requests; this file mirrors the published releases.
 
 <!-- Updated automatically by release-drafter as PRs are merged to `main`. -->
 
-## [1.4.0] - 2026-12-20
+## [1.4.0] - 2026-12-23
 
 A feature release, the first after 1.1.3; the versions 1.2.0 and 1.3.0 were
 not released on their own and are part of it. The state database moves from
@@ -103,6 +103,11 @@ document. Every new option is off until configured.
   `X-Papaia-Correlation-Id` with the run id.
 
 ### Security
+- The rights providers never keep or derive wider rights in these cases: a
+  group folder mounted inside another Nextcloud group folder is evaluated on
+  its own, without the outer folder's groups or shares; a moved SharePoint or
+  OneDrive folder has the permissions below it read again at the next run; and
+  permissions read earlier are dropped while a job derives no rights.
 - The image keeps the rclone build and the `login.defs` / `passwd` raise of
   1.1.3: rclone 1.76.1 from its pinned source with Go 1.27.5 and
   `golang.org/x/net` v0.64.0 (`docker/rclone-x-net.patch`), and shadow at

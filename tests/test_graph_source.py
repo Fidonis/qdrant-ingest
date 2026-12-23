@@ -419,6 +419,41 @@ def test_sharing_changes_on_a_folder_reach_the_files_below_it(
     assert plan["acl_users"] == ["dave@contoso.com"] and plan["acl_groups"] == []
 
 
+def test_a_moved_folder_has_the_permissions_below_it_read_again(
+    wired: EngineHarness, graph: FakeGraph
+) -> None:
+    graph.permissions["i-a"] = [_grant(group={"id": TEAM_GROUP})]
+    job = _job(source={"rights": {"provider": "graph", "group_map": {TEAM_GROUP: "/team"}}})
+    assert wired.runner.run_job(job, "manual_rest").status == "success"
+    assert _by_item(wired)["Plan.docx"]["acl_groups"] == ["/team"]
+
+    # Only the moved folder is reported; what lies below it inherits from the new parent.
+    graph.permissions["i-a"] = [_grant(user={"email": "dave@contoso.com"})]
+    graph.change("f-projects", parentReference={"id": "f-archive"})
+    run = wired.runner.run_job(job, "manual_rest")
+    assert run.status == "success", run.error
+    plan = _by_item(wired)["Plan.docx"]
+    assert plan["acl_users"] == ["dave@contoso.com"] and plan["acl_groups"] == []
+
+
+def test_rights_switched_on_again_are_not_taken_from_before(
+    wired: EngineHarness, graph: FakeGraph
+) -> None:
+    graph.permissions["i-a"] = [_grant(group={"id": TEAM_GROUP})]
+    rights = {"provider": "graph", "group_map": {TEAM_GROUP: "/team"}}
+    assert wired.runner.run_job(_job(source={"rights": rights}), "manual_rest").status == "success"
+
+    # The change is reported while the job derives no rights, and only then.
+    graph.permissions["i-a"] = [_grant(user={"email": "dave@contoso.com"})]
+    graph.change("i-a")
+    assert wired.runner.run_job(_job(), "manual_rest").status == "success"
+
+    run = wired.runner.run_job(_job(source={"rights": rights}), "manual_rest")
+    assert run.status == "success", run.error
+    plan = _by_item(wired)["Plan.docx"]
+    assert plan["acl_users"] == ["dave@contoso.com"] and plan["acl_groups"] == []
+
+
 # ── tuning ───────────────────────────────────────────────────────────────────
 
 

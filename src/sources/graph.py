@@ -364,6 +364,7 @@ class _Delta:
         self.items: dict[str, dict[str, Any]] = manifest.setdefault("items", {})
         self.changed: set[str] = set()
         self.shared: set[str] = set()
+        self.moved: set[str] = set()
 
     def apply(self, item: Mapping[str, Any]) -> None:
         item_id = item.get("id")
@@ -383,6 +384,8 @@ class _Delta:
             entry["name"] = unicodedata.normalize("NFC", item["name"])
         parent = item.get("parentReference")
         if isinstance(parent, Mapping) and isinstance(parent.get("id"), str):
+            if entry.get("parent", parent["id"]) != parent["id"]:
+                self.moved.add(item_id)
             entry["parent"] = parent["id"]
         if "folder" in item:
             entry["kind"] = "folder"
@@ -562,6 +565,11 @@ def _sync(
         _read_permissions(
             client, manifest, drive, wanted, delta, source.rights.refresh_hours, clock
         )
+    else:
+        # The delta position moves on without rights, so what was read earlier
+        # must not come back when they are switched on again.
+        manifest.pop("perms", None)
+        manifest.pop("perms_read_at", None)
 
     manifest["cached"] = {item_id: cached[item_id] for item_id in wanted if item_id in cached}
     manifest["files"] = {
@@ -585,10 +593,11 @@ def _read_permissions(
     perms: dict[str, Any] = manifest.setdefault("perms", {})
     full = now - float(manifest.get("perms_read_at") or 0) >= refresh_hours * 3600
     items = manifest["items"]
-    # A sharing change on a folder changes what everything below it inherits.
-    shared_folders = {
+    # A sharing change on a folder, or a move of it, changes what everything below
+    # it inherits; the delta query reports the folder alone.
+    changed_folders = {
         item_id
-        for item_id in delta.shared
+        for item_id in delta.shared | delta.moved
         if items.get(item_id, {}).get("kind") == "folder" or item_id == manifest.get("root_id")
     }
     for item_id in sorted(wanted):
@@ -596,7 +605,7 @@ def _read_permissions(
             full
             or item_id not in perms
             or item_id in delta.changed
-            or (shared_folders and _is_below(item_id, shared_folders, items))
+            or (changed_folders and _is_below(item_id, changed_folders, items))
         ):
             values = client.values(
                 f"/drives/{drive}/items/{quote(item_id, safe='!')}/permissions"

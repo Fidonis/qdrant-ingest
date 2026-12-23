@@ -287,7 +287,9 @@ From that it writes `acl_users` and `acl_groups` per folder, exactly as
 
 - **Inside a group folder** the groups that may read it. Outside group
   folders the job-wide `acl_users`/`acl_groups` of the target apply; without
-  them such files are readable by nobody.
+  them such files are readable by nobody. A group folder mounted inside
+  another one is evaluated on its own: neither the outer folder's groups nor a
+  share of a folder above its mount point apply to it.
 - **Shares** add the user or group they name to the shared file or folder and
   everything below it. Public links, e-mail, federated, team and talk shares
   grant nothing in search and are reported as warnings.
@@ -535,7 +537,8 @@ rights. The identity provider must know persons by the same e-mail address.
 The permissions of files the delta query reports as changed are read again
 at the next run, and `rights.refresh_hours` (default 24) reads every file's
 permissions again in any case. A permission change alone does not change a
-file, so without further setup it is applied within `refresh_hours`. With
+file, so without further setup it is applied within `refresh_hours`. A moved
+folder has the permissions of every file below it read at the next run. With
 `rights.track_sharing_changes: true` the delta query reports sharing changes
 too (a folder's change reaches the files below it) and they are applied at the
 next run; Microsoft documents that this needs the application permission

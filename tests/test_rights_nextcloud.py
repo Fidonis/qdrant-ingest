@@ -82,6 +82,17 @@ def test_shares_add_persons_and_groups_below_them() -> None:
     assert any("public link share" in warning for warning in rights.warnings)
 
 
+def test_a_group_folder_mounted_inside_another_has_its_own_rights() -> None:
+    folders = [
+        GroupFolder("Team", {"nc-all": 31}),
+        GroupFolder("Team/Board", {"nc-board": 31}),
+    ]
+    rights = _derive(folders=folders, shares=[Share("/Team", 0, "bob", 1)])
+    assert rights.grant_for("Team/a.pdf") == Grant(("bob",), ("/staff",))
+    # Neither the outer folder's groups nor a share of it reach into the inner one.
+    assert rights.grant_for("Team/Board/minutes.pdf") == Grant((), ("/board",))
+
+
 def test_advanced_permissions_narrow_and_never_widen() -> None:
     folder = GroupFolder("Team", {"nc-hr": 31, "nc-board": 31, "nc-all": 1}, acl=True)
     rules = {
