@@ -5,21 +5,37 @@ run cancellation. An assistant should be able to *trigger* a reindex, never
 to destroy an index. ``trigger_reindex`` may additionally only pick a mode
 that is no more destructive than the configured one — see
 :func:`resolve_trigger_mode`.
+
+Every tool is a declared operation (:mod:`mcp_app.operations`): its input is
+checked against the declared schema before it runs. The standard operations
+``describe_access`` and ``check_access`` answer with the caller's own rights
+(:mod:`mcp_app.access`).
 """
 
 import logging
-from typing import Any, Literal
+from collections.abc import Callable, Collection
+from typing import Annotated, Any, Literal
 
 from fastmcp import FastMCP
+from fastmcp.server.dependencies import get_http_request
+from pydantic import Field
 
 from catalog.schema import JobConfig
+from config import Settings
 from engine.locks import RunRejectedError
 from engine.runner import Mode
 from engine.service import JobEngine, UnknownJobError
+from mcp_app import access
+from mcp_app.operations import OPERATIONS, declared_tool
 
 logger = logging.getLogger("mcp.tools")
 
 RequestedMode = Literal["full", "append", "upsert"]
+
+# The key under which the gate (mcp_app.server) leaves the validated claims in
+# the request scope state.
+STATE_CLAIMS = "oidc_claims"
+DEFAULT_OPERATOR_ROLE: str = Settings.model_fields["oidc_operator_role"].default
 
 # How destructive a mode is. A tool caller may never move *up* this ladder
 # beyond what the job itself is configured for.
@@ -63,8 +79,31 @@ def _full_allowed(job: JobConfig) -> bool:
     return job.mcp_allow_full and job.full_scope != "collection"
 
 
-def register_tools(mcp: FastMCP, engine: JobEngine) -> None:
-    """Register every tool against the shared JobEngine."""
+def caller_roles() -> Collection[str] | None:
+    """The roles of the token the gate validated for this request.
+
+    ``None`` when no validated token is in scope, as for an in-process call.
+    """
+    try:
+        request = get_http_request()
+    except RuntimeError:
+        return None
+    claims = getattr(request.state, STATE_CLAIMS, None)
+    roles = getattr(claims, "all_roles", None)
+    return set(roles) if isinstance(roles, set) else None
+
+
+def register_tools(
+    mcp: FastMCP,
+    engine: JobEngine,
+    operator_role: str = DEFAULT_OPERATOR_ROLE,
+    roles: Callable[[], Collection[str] | None] = caller_roles,
+) -> None:
+    """Register every declared tool against the shared JobEngine.
+
+    ``operator_role`` is the role the gate demands; ``roles`` returns the
+    caller's roles, both only for the answers of the standard operations.
+    """
 
     def _job(job_id: str) -> JobConfig:
         try:
@@ -72,13 +111,11 @@ def register_tools(mcp: FastMCP, engine: JobEngine) -> None:
         except UnknownJobError as exc:
             raise ValueError(f"unknown job '{job_id}'") from exc
 
-    @mcp.tool
     def list_ingest_jobs() -> dict[str, Any]:
         """List the configured ingestion jobs with their schedule and last run."""
         jobs = [engine.job_summary(job) for job in engine.jobs()]
         return {"jobs": jobs, "count": len(jobs)}
 
-    @mcp.tool
     def get_ingest_job(job_id: str) -> dict[str, Any]:
         """Return one job's resolved configuration (secrets redacted) and recent runs.
 
@@ -87,7 +124,6 @@ def register_tools(mcp: FastMCP, engine: JobEngine) -> None:
         """
         return engine.job_detail(_job(job_id))
 
-    @mcp.tool
     def trigger_reindex(job_id: str, mode: RequestedMode | None = None) -> dict[str, Any]:
         """Start an ingestion run for a job.
 
@@ -118,7 +154,6 @@ def register_tools(mcp: FastMCP, engine: JobEngine) -> None:
             "run_id": result["run_id"],
         }
 
-    @mcp.tool
     def get_ingest_status(job_id: str | None = None) -> dict[str, Any]:
         """Return the service health plus per-job status.
 
@@ -131,7 +166,6 @@ def register_tools(mcp: FastMCP, engine: JobEngine) -> None:
             "jobs": [engine.job_summary(job) for job in jobs],
         }
 
-    @mcp.tool
     def list_ingest_runs(job_id: str | None = None, limit: int = 10) -> dict[str, Any]:
         """List recent ingestion runs, newest first.
 
@@ -143,7 +177,6 @@ def register_tools(mcp: FastMCP, engine: JobEngine) -> None:
         runs = engine.list_runs(job_id=job_id, limit=bounded)
         return {"runs": [run.as_dict() for run in runs], "count": len(runs)}
 
-    @mcp.tool
     def get_ingest_run(run_id: str) -> dict[str, Any]:
         """Return one run with its counters and event log.
 
@@ -155,14 +188,55 @@ def register_tools(mcp: FastMCP, engine: JobEngine) -> None:
             raise ValueError(f"unknown run '{run_id}'")
         return detail
 
-    @mcp.tool
     def list_ingest_collections() -> dict[str, Any]:
         """List the target collections with point counts and embedding metadata."""
         collections = engine.collections()
         return {"collections": collections, "count": len(collections)}
 
-    @mcp.tool
     def reload_ingest_config() -> dict[str, Any]:
-        """Re-read jobs.yaml and report validation errors without restarting."""
+        """Re-read jobs.yaml and report validation errors without restarting.
+
+        A repeated call is harmless: it reads the same file again.
+        """
         engine.reload_config()
         return engine.config_info()
+
+    # ── standard operations: the caller's own rights ─────────────────────────
+
+    def describe_access() -> dict[str, Any]:
+        """Describe your own rights on this server: the jobs you may read and run
+        (trigger_reindex) and the collections you may list. Ids and rights only.
+        """
+        entitled = access.holds_rights(roles(), operator_role)
+        return access.describe_access(entitled, engine.jobs())
+
+    def check_access(
+        resources: Annotated[
+            list[access.AccessResource], Field(min_length=1, max_length=access.CHECK_MAX)
+        ],
+        right: access.Right,
+    ) -> dict[str, Any]:
+        """Check one right (read, write or delete) on up to 100 resources, each
+        {type, id} with type 'job' (id = job id) or 'collection' (id = collection
+        name): allowed or not for each, in the asked order. Without side effects.
+        """
+        entitled = access.holds_rights(roles(), operator_role)
+        return access.check_access(entitled, engine.jobs(), resources, right)
+
+    tools: list[Callable[..., dict[str, Any]]] = [
+        list_ingest_jobs,
+        get_ingest_job,
+        trigger_reindex,
+        get_ingest_status,
+        list_ingest_runs,
+        get_ingest_run,
+        list_ingest_collections,
+        reload_ingest_config,
+        describe_access,
+        check_access,
+    ]
+    missing = set(OPERATIONS) - {fn.__name__ for fn in tools}
+    if missing:  # pragma: no cover - a declared operation without a tool is a bug
+        raise RuntimeError(f"declared operations without a tool: {sorted(missing)}")
+    for fn in tools:
+        mcp.add_tool(declared_tool(fn))

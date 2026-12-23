@@ -27,10 +27,30 @@ The driver generates the test documents (Markdown, PDF, DOCX, XLSX) into
 7. Append semantics: only new documents embed; changed documents are counted
    as `skipped_changed` and keep their old text.
 
-`work/` and `config-live/` are runtime state and gitignored. The stack is
+The driver writes `config-live/catalog/connections.yaml` with the stack's
+Qdrant as connection `primary` (api-key encrypted with the
+`QI_CONNECTIONS_SECRET` of the ingest service); the jobs in `jobs.yaml`
+write to it. `work/` and `config-live/` are runtime state and gitignored. The stack is
 torn down with volumes at the end of a successful run; after a failure it is
 left up for inspection (`docker compose down -v` in this directory cleans
 up).
 
 Host ports are chosen to avoid clashes: ingest on 18300, Qdrant on 16333,
 the embeddings stub on 18090.
+
+## Docling extraction
+
+`docling.compose.yml` checks the docling path against a real docling-serve
+(pinned by digest) and a real Tika. docling-serve sits on an internal network
+without a route out, so the check also proves that no model is downloaded at
+runtime. The checker generates a DOCX, a 60-row XLSX, a PDF and a scanned PNG
+with German text, converts each through `process_file` with
+`extraction.engine: docling`, and asserts that the sheet is cut into row groups
+that each repeat the header, that no row is lost, and that OCR reads the scan.
+
+```bash
+docker compose -f tests/functional/docling.compose.yml --profile check run --rm checker
+docker compose -f tests/functional/docling.compose.yml --profile check down -v
+```
+
+The docling-serve image is about 8 GB.

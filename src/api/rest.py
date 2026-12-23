@@ -7,11 +7,13 @@ from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, 
 from starlette.routing import Route
 
 from api.auth import check_bearer
+from api.curation import register_curation_routes
 from api.metrics import Metrics
-from api.models import RunRequest, ValidateRequest
+from api.models import ChunkPreviewRequest, RunRequest, SandboxRequest, ValidateRequest
 from config import APP_NAME, APP_VERSION, Settings
 from engine.locks import RunRejectedError
 from engine.service import JobEngine, JobStillActiveError, UnknownJobError
+from engine.tuning import TuningError, TuningService, UnknownSandboxError
 
 
 def create_app(
@@ -74,6 +76,19 @@ def create_app(
     def get_job(job_id: str) -> dict[str, Any]:
         job = _job_or_404(job_id)
         return engine.job_detail(job)
+
+    @v1.get("/jobs/{job_id}/rights")
+    def job_rights(job_id: str) -> dict[str, Any]:
+        job = _job_or_404(job_id)
+        rights = engine.job_rights(job)
+        if rights is None:
+            detail = (
+                f"job '{job_id}' has no rights provider"
+                if job.rights_provider is None
+                else f"job '{job_id}' has not derived its rights yet"
+            )
+            raise HTTPException(status_code=404, detail=detail)
+        return rights
 
     @v1.post("/jobs/{job_id}/run", status_code=202)
     def run_job(job_id: str, body: RunRequest | None = None) -> dict[str, Any]:
@@ -148,6 +163,64 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    # ── tuning: chunk preview and sandboxes ──────────────────────────────────
+
+    def _tuning() -> TuningService:
+        if engine.tuning is None:
+            raise HTTPException(status_code=404, detail="tuning is not available")
+        return engine.tuning
+
+    @v1.post("/jobs/{job_id}/chunk-preview")
+    def chunk_preview(job_id: str, body: ChunkPreviewRequest | None = None) -> dict[str, Any]:
+        job = _job_or_404(job_id)
+        request = body or ChunkPreviewRequest()
+        try:
+            return _tuning().preview(
+                job,
+                files=request.files,
+                sample=request.sample,
+                chunking=request.chunking.overrides() if request.chunking else None,
+                extraction=request.extraction.overrides() if request.extraction else None,
+                max_chunks=request.max_chunks,
+            )
+        except TuningError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+
+    @v1.post("/sandbox", status_code=202)
+    def create_sandbox(body: SandboxRequest) -> dict[str, Any]:
+        job = _job_or_404(body.job_id)
+        try:
+            return _tuning().create_sandbox(
+                job,
+                files=body.files,
+                sample=body.sample,
+                chunking=body.chunking.overrides() if body.chunking else None,
+                extraction=body.extraction.overrides() if body.extraction else None,
+                ttl_seconds=body.ttl_seconds,
+                readers=body.readers.model_dump() if body.readers else None,
+            )
+        except TuningError as exc:
+            raise HTTPException(status_code=exc.status, detail=str(exc)) from exc
+
+    @v1.get("/sandbox")
+    def list_sandboxes() -> list[dict[str, Any]]:
+        return _tuning().list_sandboxes()
+
+    @v1.get("/sandbox/{sandbox_id}")
+    def get_sandbox(sandbox_id: str) -> dict[str, Any]:
+        try:
+            return _tuning().get_sandbox(sandbox_id)
+        except UnknownSandboxError as exc:
+            raise HTTPException(status_code=404, detail=f"unknown sandbox '{sandbox_id}'") from exc
+
+    @v1.delete("/sandbox/{sandbox_id}")
+    def delete_sandbox(sandbox_id: str) -> dict[str, Any]:
+        try:
+            _tuning().delete_sandbox(sandbox_id)
+        except UnknownSandboxError as exc:
+            raise HTTPException(status_code=404, detail=f"unknown sandbox '{sandbox_id}'") from exc
+        return {"deleted": sandbox_id}
+
     # ── runs ─────────────────────────────────────────────────────────────────
 
     @v1.delete("/jobs/{job_id}/runs")
@@ -204,6 +277,10 @@ def create_app(
     def list_collections() -> list[dict[str, Any]]:
         return engine.collections()
 
+    @v1.get("/sources")
+    def list_sources() -> list[dict[str, Any]]:
+        return engine.named_sources()
+
     @v1.get("/config")
     def get_config() -> dict[str, Any]:
         return engine.config_info()
@@ -233,6 +310,7 @@ def create_app(
                 status_code=409, detail=f"job '{job_id}' is still in the catalog"
             ) from exc
 
+    register_curation_routes(v1, engine)
     app.include_router(v1)
     if mcp_app is not None:
         # An exact route, not a mount. A Mount matches only paths *below* its

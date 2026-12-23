@@ -11,11 +11,13 @@ say.
 
 import hashlib
 import json
+from collections.abc import Mapping
 from pathlib import Path
 
-from catalog.schema import JobConfig
+from catalog.schema import METADATA_PAYLOAD_KEYS, JobConfig
 from chunk import CHUNKER_VERSION
 from config import Settings
+from embed.sparse import SPARSE_MODEL
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -43,7 +45,7 @@ def job_params_sha(job: JobConfig, settings: Settings) -> str:
     # that reaches a run always has one.
     assert job.embedding.model is not None
     model = job.embedding.model
-    parts = (
+    parts: tuple[str, ...] = (
         model,
         job.chunking.strategy,
         str(job.chunking.words),
@@ -56,10 +58,21 @@ def job_params_sha(job: JobConfig, settings: Settings) -> str:
         str(settings.min_chars_per_page),
         str(job.expand_embedded),
     )
+    # Appended only when set, so the hash of a job that uses none of them stays
+    # what it was and an upgrade does not re-embed every document.
+    if job.chunking.max_chars is not None:
+        parts += (f"max_chars={job.chunking.max_chars}",)
+    if job.extraction.engine != "tika":
+        parts += (
+            f"extraction={job.extraction.engine}",
+            f"docling_ocr={settings.docling_ocr_languages}",
+        )
+    if job.target.hybrid:
+        parts += (f"sparse={SPARSE_MODEL}",)
     return sha256_bytes("|".join(parts).encode("utf-8"))
 
 
-def access_sha(access: dict[str, list[str]]) -> str | None:
+def access_sha(access: Mapping[str, object]) -> str | None:
     """Hash of a document's access fields; None when it has none.
 
     None matches the empty ``rights_sha`` of rows written before the column
@@ -68,3 +81,26 @@ def access_sha(access: dict[str, list[str]]) -> str | None:
     if not access:
         return None
     return sha256_bytes(json.dumps(access, sort_keys=True).encode("utf-8"))
+
+
+def with_option_params(params_sha: str, job: JobConfig, *, tables: bool = True) -> str:
+    """``params_sha`` extended by the options that change chunks or payload.
+
+    Unchanged when none is set, so a job without them keeps its hash across an
+    upgrade and nothing is re-embedded. ``tables`` says whether the file is chunked
+    as a table: chunking.table re-indexes tables only, document_metadata every file.
+    A property a native source writes itself (an item field, such as the sender of
+    a mail) is rewritten in place like the access fields and does not count.
+    """
+    parts: list[str] = []
+    if tables and job.chunking.table is not None:
+        parts.append("table=" + job.chunking.table.model_dump_json())
+    item_fields = set(getattr(job.source, "item_fields", ()))
+    metadata = sorted(
+        name for name in job.document_metadata if METADATA_PAYLOAD_KEYS[name] not in item_fields
+    )
+    if metadata:
+        parts.append("metadata=" + ",".join(metadata))
+    if not parts:
+        return params_sha
+    return sha256_bytes("|".join([params_sha, *parts]).encode("utf-8"))

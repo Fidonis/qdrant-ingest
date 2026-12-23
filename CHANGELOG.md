@@ -12,10 +12,130 @@ based on merged pull requests; this file mirrors the published releases.
 
 <!-- Updated automatically by release-drafter as PRs are merged to `main`. -->
 
+## [1.4.0] - 2026-12-23
+
+A feature release, the first after 1.1.3; the versions 1.2.0 and 1.3.0 were
+not released on their own and are part of it. The state database moves from
+schema version 2 to 6 (migrations 3 to 6, forward only); a 1.1 build refuses
+a database written by 1.4. Every applied migration is now recorded on its own,
+so a step is never skipped. A 1.1 catalog loads unchanged and keeps its
+`params_sha`, so the upgrade embeds nothing again. The first upsert run of a
+job with access fields writes its rights hash with one payload-only update per
+document. Every new option is off until configured.
+
+### Added
+- Per-document rights: `target.acl_users` and `target.acl_groups` name the
+  persons and groups allowed to read a job's documents, job-wide, and
+  `target.acl_rules` per folder (the longest matching prefix wins). The fields
+  are written into every point and keyword-indexed. An upsert run compares a
+  rights hash per document and rewrites only the access fields in place,
+  without re-embedding; this also reaches documents indexed before and the
+  last good version of a document that can no longer be indexed (#64).
+- Optional extraction through docling-serve per job
+  (`extraction: {engine: docling, fallback: true}`, settings `QI_DOCLING_*`),
+  with Tika as the fallback. Converted markdown is chunked at headings and
+  blocks; a long table becomes groups of whole rows that repeat the header.
+  Every point carries `extraction` (`native`, `tika` or `docling`) (#82).
+- `chunking.max_chars` caps every chunk in characters. A chunk the embedding
+  endpoint rejects as too long is halved and embedded again (at most six
+  times); only a document whose pieces never fit becomes `failed_embed`, and
+  the run goes on (#82).
+- Every embedding request carries the header `x-papaia-data-class` with the
+  data class of the target collection, read from the `data_class` field of
+  its `_collection_meta` record: missing means `internal`, an unknown value
+  means `professional_secret`. A run logs its class at `INFO`. Rewriting the
+  meta record after a run keeps fields the ingester does not own, so a class
+  set by the managing side survives. The class is not written into the
+  points (#82).
+- Named sources: a top-level `sources:` list that jobs reference with
+  `source: {ref, path?, label?}`; `GET /v1/sources` lists them with the
+  origin of each credential and the jobs using them (#84).
+- Nextcloud rights provider: `rights: {provider: nextcloud, group_map}` on a
+  webdav source derives `acl_users` and `acl_groups` per folder from group
+  folders, their advanced permissions and shares at every run, read-only and
+  fail-closed; `GET /v1/jobs/{id}/rights` shows the last result (#85).
+- Source credentials can reference a company account in papaia Connect with
+  `${connect:<account>}` (settings `QI_CONNECT_*`, client certificate in
+  `QI_CONNECT_CLIENT_CERT` and `QI_CONNECT_CLIENT_KEY`); the values reach
+  rclone through its process environment only (#83).
+- `QI_OIDC_JWKS_URL` / `QI_OIDC_DISCOVERY_URL` for an internal JWKS address of
+  the MCP token check (#96).
+- The documents API reports the extractor of each document (#94).
+- Page numbers: PDF chunks carry `page_start` and `page_end` (#90).
+- Hybrid retrieval: `target.hybrid: true` writes a sparse vector `text-sparse`
+  computed by Qdrant's `qdrant/bm25` (Qdrant 1.15.3 or later) (#89).
+- Tuning: `POST /v1/jobs/{id}/chunk-preview` and temporary sandbox
+  collections (`/v1/sandbox`) with chunking and extraction variants and
+  explicit readers; sandboxes of jobs with a rights provider are readable by
+  nobody unless readers are named (#88, #98, #100, #103).
+- Change events: `document.added`, `document.updated` and `document.removed`
+  as signed CloudEvents with ids only, from an outbox in the state database
+  (`QI_EVENTS_*`, `GET /v1/outbox`) (#93).
+- Extraction quality flags, review before indexing (`review: new|flagged`)
+  and a per-job block list (#91).
+- Row-aware tables (`chunking.table`) and the document fields
+  `document_date` and `document_author` (`document_metadata`) (#92).
+- The MCP server declares every tool as a catalog operation, validates
+  inputs against the declared schemas and offers `describe_access` and
+  `check_access` (#62).
+- SharePoint document libraries and OneDrive folders as sources
+  (`type: sharepoint`, `type: onedrive`), read through Microsoft Graph with a
+  certificate-signed app registration and GET requests only. Files are cached
+  by item id, so a rename or move is rewritten in place (`item_name`,
+  `item_path`, `web_url`) without downloading or embedding again; changes come
+  from the drive's delta query (#86).
+- `rights: {provider: graph, group_map}` maps item permissions, inherited ones
+  included, to `acl_users` and `acl_groups`, fail-closed; anonymous and
+  organisation-wide links grant nothing (#86).
+- IMAP mailbox folders as a source (`type: imap`, TLS or STARTTLS only),
+  incremental by UID and UIDVALIDITY, without changing flags. `document_date`
+  and `mail_folder` are written by default; the sender only with
+  `document_metadata: [author]`, switched in place without embedding
+  again (#87).
+- Both source types take credentials from papaia Connect
+  (`${connect:<account>}`) like the rclone sources, and the chunk preview
+  and the sandbox read their cached files under the real names.
+- Behind an egress proxy that only tunnels (`HTTPS_PROXY`, `NO_PROXY`),
+  sftp, ftp, smb and imap sources open a `CONNECT` tunnel themselves: rclone's
+  `http_proxy` for sftp and ftp, a loopback relay for smb, a tunnelled socket
+  with TLS end to end for imap. A refusal of the proxy fails the run with
+  `egress_refused: <reason> <host>:<port>: <step>`, and the tunnel sends
+  `X-Papaia-Correlation-Id` with the run id.
+
+### Security
+- The rights providers never keep or derive wider rights in these cases: a
+  group folder mounted inside another Nextcloud group folder is evaluated on
+  its own, without the outer folder's groups or shares; a moved SharePoint or
+  OneDrive folder has the permissions below it read again at the next run; and
+  permissions read earlier are dropped while a job derives no rights.
+- The image keeps the rclone build and the `login.defs` / `passwd` raise of
+  1.1.3: rclone 1.76.1 from its pinned source with Go 1.27.5 and
+  `golang.org/x/net` v0.64.0 (`docker/rclone-x-net.patch`), and shadow at
+  exactly 1:4.17.5-0+deb13u1 (CVE-2026-135901, CVE-2026-150246).
+
+## [1.1.3] - 2026-12-16
+
+A security release of the 1.1 line. The configuration, the job catalog and
+the state database are unchanged.
+
 ### Security
 - The image raises `login.defs` and `passwd` to exactly 1:4.17.5-0+deb13u1
-  (CVE-2026-135901, CVE-2026-150246). Debian replaced the version pinned
-  before in its archive, so the image could no longer be built.
+  (CVE-2026-150246, HIGH; DSA-6714-1). Debian replaced the version pinned
+  before in its archive, so 1.1.2 can no longer be built from its source.
+- The image builds its `rclone` binary from the source of rclone v1.76.1 with
+  Go 1.27.5 and `golang.org/x/net` v0.64.0 (CVE-2026-97044, CVE-2026-97047,
+  CVE-2026-97048, CVE-2026-97049 and CVE-2026-97053, HIGH). 1.1.2 carries the
+  published rclone 1.76.0, and the published 1.76.1 still has
+  `golang.org/x/net` v0.62.0. Only the `golang.org/x` modules move, the source
+  of rclone is unchanged, and `rclone version` reports `v1.76.1-papaia`. The
+  license text is in the image at `/usr/share/licenses/rclone/COPYING`.
+  The build goes away, and the image copies the published binary again, once
+  an rclone release is built with `golang.org/x/net` v0.64.0 or later.
+  Listing and copying were tested with this build against test servers for S3,
+  WebDAV, SFTP, SMB, FTP, HTTP and Azure Blob. Google Drive was not tested, as
+  that needs a real account. The image of 1.1.2 stays available for a way back.
+- Nothing else changes: the base digest, the Python dependencies and the
+  other package upgrades stay as in 1.1.2.
 
 ## [1.1.2] - 2026-12-12
 
@@ -293,7 +413,9 @@ First release.
 - Signed multi-arch images published to GHCR on release, and MCP registry
   publication under `de.fidonis/qdrant-ingest`
 
-[Unreleased]: https://github.com/Fidonis/qdrant-ingest/compare/v1.1.2...main
+[Unreleased]: https://github.com/Fidonis/qdrant-ingest/compare/v1.4.0...main
+[1.4.0]: https://github.com/Fidonis/qdrant-ingest/compare/v1.1.3...v1.4.0
+[1.1.3]: https://github.com/Fidonis/qdrant-ingest/compare/v1.1.2...v1.1.3
 [1.1.2]: https://github.com/Fidonis/qdrant-ingest/compare/v1.1.1...v1.1.2
 [1.1.1]: https://github.com/Fidonis/qdrant-ingest/compare/v1.1.0...v1.1.1
 [1.1.0]: https://github.com/Fidonis/qdrant-ingest/compare/v1.0.1...v1.1.0

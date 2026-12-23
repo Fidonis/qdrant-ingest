@@ -87,14 +87,24 @@ what lets several jobs share one collection: a job's scope is
 | `acl_users` / `acl_groups` | optional persons and groups allowed to read the document, keyword-indexed; set per job or per folder, see [Access fields](docs/jobs-yaml.md#access-fields) |
 | `ingest_job` / `ingest_run` | job scope and generation, keyword-indexed |
 | `title`, `file_name`, `rel_path`, `source_label` | provenance |
-| `chunk_index`, `total_chunks`, `file_type`, `media_type` | chunk metadata |
+| `chunk_index`, `total_chunks`, `file_type`, `media_type` | chunk metadata; `chunk_index` counts from 0 |
+| `page_start`, `page_end` | the first and the last page (1-based) the chunk comes from; PDF only, absent where the page cannot be told |
 | `file_mtime`, `file_size`, `content_sha256`, `ingested_at` | change tracking |
 | `embedding_model`, `collection` | which model wrote this |
+
+A collection created with `target.hybrid: true` also carries a sparse vector
+`text-sparse` per point (computed by Qdrant's built-in `qdrant/bm25` model, IDF
+applied at query time; Qdrant 1.15.3 or later); see
+[Hybrid retrieval](docs/jobs-yaml.md#hybrid-retrieval).
 
 A single `_collection_meta` point per collection records the embedding model
 and vector dimension for query-time vectorisation. Its id is
 `uuid5(9e3a5c2f-8b7d-4f1e-a6b3-2d8c9e4f1a02, <collection>)` — the one
-constant that must match the consuming side bit for bit.
+constant that must match the consuming side bit for bit. The record may also
+carry a `data_class` set by the side that manages the collection; the ingester
+sends it as `x-papaia-data-class` on every embedding request and keeps it
+when it rewrites the record (see
+[Data class on embedding requests](docs/operations.md#data-class-on-embedding-requests)).
 
 ## Layout
 
@@ -244,6 +254,10 @@ is free; `/metrics` follows `QI_METRICS_AUTH`.
 | POST | `/v1/jobs/{id}/pause` · `/resume` | runtime-only scheduling switch |
 | GET | `/v1/jobs/{id}/preview` | what a run would ingest, without running (`limit`) |
 | GET | `/v1/jobs/{id}/documents` | the documents a job tracks and what happened to each (`status`, `q`, `run_id`, `order`, `limit`, `offset`) |
+| GET | `/v1/jobs/{id}/quality` | documents whose extraction looks empty, scanned or garbled ([curation](docs/curation.md)) |
+| POST | `/v1/jobs/{id}/review` | approve or reject documents waiting for review (`sources`, `decision`, `by`, `reason`) |
+| GET · POST · DELETE | `/v1/jobs/{id}/blocks` | the block list: documents removed from the index that no run brings back |
+| GET | `/v1/outbox` | change events waiting for delivery and the ones that failed ([change events](docs/change-events.md)) |
 | GET | `/v1/runs` · `/v1/runs/{id}` | run history with counters, progress and events (`job_id`, `status`, `since`, `limit`) |
 | DELETE | `/v1/runs/{id}` | cooperative abort |
 | DELETE | `/v1/jobs/{id}/runs` | delete a job's run history, optionally for a period (`since`, `until`, `dry_run`, `confirm`) |
@@ -265,7 +279,7 @@ between. The final counters are written when the run ends, as before.
 `GET /v1/jobs/{id}/documents` answers `total` (over the filter), `counts` per
 status (over the whole job) and one page of `items`, each with `source`,
 `rel_path`, `status`, `last_error`, `indexed_at`, `chunk_count`, `size`,
-`media_type` and `last_run_id`. `order` is `path` (default) or `recent`; an
+`media_type`, `last_run_id` and `quality` (the quality flag or `null`). `order` is `path` (default) or `recent`; an
 unknown `status` or `order` is a 422, an unknown job a 404.
 
 `POST /v1/config/validate` takes `{"raw": "<catalog text>"}`, runs it through the
@@ -274,7 +288,8 @@ answers `ok`, `errors` (`job_id`, `field`, `message`) and `jobs`. A catalog with
 errors is still a 200; nothing is written or applied.
 
 `GET /health` lists `features`, what this build offers beyond the original
-surface (`run_progress`, `documents`, `validate`, `delete_runs`, `secret_store`). A client that
+surface (`run_progress`, `documents`, `validate`, `delete_runs`, `quality`,
+`review`, `blocks`, `tables`, `change_events`, `secret_store`). A client that
 talks to several releases checks the list instead of comparing versions.
 
 `DELETE /v1/jobs/{id}/runs` deletes the runs of a job, with their event logs.
@@ -309,11 +324,19 @@ provider.
 
 The MCP endpoint is served at `QI_MCP_PATH` (default `/mcp`) and is secured
 with OIDC: a bearer token validated against the issuer's JWKS, carrying the
-configured audience and the operator realm role.
+configured audience and the operator role (realm or client role). A token a
+module obtained by token exchange for that audience is accepted on the same
+terms.
 
 `list_ingest_jobs` · `get_ingest_job` · `trigger_reindex` ·
 `get_ingest_status` · `list_ingest_runs` · `get_ingest_run` ·
-`list_ingest_collections` · `reload_ingest_config`
+`list_ingest_collections` · `reload_ingest_config` · `describe_access` ·
+`check_access`
+
+`describe_access` and `check_access` answer with the caller's own rights on
+jobs and collections, without side effects. Every tool's input is checked
+against a declared schema; effects, data classes and the catalog entry to
+declare are in [docs/catalog.md](docs/catalog.md).
 
 There is deliberately **no destructive tool**: no orphan cleanup, no
 collection deletion, no run cancellation, no deletion of run history. `trigger_reindex` may only pick a
