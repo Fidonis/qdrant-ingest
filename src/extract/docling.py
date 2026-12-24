@@ -200,7 +200,8 @@ class DoclingClient:
             if self._poll_wait <= 0:
                 self._sleep(1.0)
 
-    def _result(self, task_id: str) -> str:
+    def _result(self, task_id: str) -> tuple[str, list[str]]:
+        """The markdown, and what docling-serve could not convert."""
         response = self._request("GET", f"/v1/result/{task_id}")
         if response.status_code >= 400:
             raise DoclingError(
@@ -218,7 +219,13 @@ class DoclingClient:
         if not isinstance(document, dict):
             raise DoclingError("docling returned no document", terminal=False)
         markdown = document.get("md_content")
-        return markdown if isinstance(markdown, str) else ""
+        problems: list[str] = []
+        if status == "partial_success":
+            errors = payload.get("errors") or []
+            problems = [f"docling: {error}" for error in errors] or [
+                "docling converted only a part of the document"
+            ]
+        return (markdown if isinstance(markdown, str) else ""), problems
 
     def clear_stale_results(self, older_than: float) -> bool:
         """Ask docling-serve to drop results older than ``older_than`` seconds.
@@ -242,12 +249,13 @@ class DoclingClient:
         name = filename or path.name
         task_id = self._submit(path, name)
         self._wait(task_id)
-        markdown = self._result(task_id)
+        markdown, problems = self._result(task_id)
         return ExtractionResult(
             text=markdown.strip(),
             media_type=mimetypes.guess_type(name)[0],
             title=None,
             pages=None,
+            exceptions=problems,
         )
 
 

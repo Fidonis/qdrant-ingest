@@ -59,22 +59,16 @@ def _find_head(
     return -1
 
 
-def page_ranges(text: str, page_starts: list[int], chunks: list[str]) -> list[PageRange | None]:
-    """(first page, last page) per chunk, 1-based; None where it cannot be told.
-
-    ``page_starts`` are the offsets in ``text`` at which pages begin, as the
-    extractor reports them. Without any, every entry is None.
-    """
-    if not page_starts:
-        return [None] * len(chunks)
+def chunk_spans(text: str, chunks: list[str]) -> list[tuple[int, int] | None]:
+    """Offsets in ``text`` of each chunk's first and last word; None where a
+    chunk cannot be found again."""
     matches = list(_WORD_RE.finditer(text))
     words = [match.group() for match in matches]
-    pages = [page_at(page_starts, match.start()) for match in matches]
     index: dict[str, list[int]] = {}
     for position, word in enumerate(words):
         index.setdefault(word, []).append(position)
 
-    result: list[PageRange | None] = []
+    result: list[tuple[int, int] | None] = []
     cursor = 0
     for chunk in chunks:
         chunk_words = chunk.split()
@@ -92,8 +86,22 @@ def page_ranges(text: str, page_starts: list[int], chunks: list[str]) -> list[Pa
                 result.append(None)
                 continue
             last = tail_at + len(tail) - 1
-        result.append((pages[first], pages[last]))
+        result.append((matches[first].start(), matches[last].start()))
         # The next chunk starts after this one's start (overlap keeps it before
         # this one's end).
         cursor = first + 1
     return result
+
+
+def page_ranges(text: str, page_starts: list[int], chunks: list[str]) -> list[PageRange | None]:
+    """(first page, last page) per chunk, 1-based; None where it cannot be told.
+
+    ``page_starts`` are the offsets in ``text`` at which pages begin, as the
+    extractor reports them. Without any, every entry is None.
+    """
+    if not page_starts:
+        return [None] * len(chunks)
+    return [
+        None if span is None else (page_at(page_starts, span[0]), page_at(page_starts, span[1]))
+        for span in chunk_spans(text, chunks)
+    ]

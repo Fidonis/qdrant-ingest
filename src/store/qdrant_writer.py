@@ -30,7 +30,7 @@ from qdrant_client.models import (
 )
 
 from embed.sparse import MIN_QDRANT_VERSION, SPARSE_MODEL, SPARSE_VECTOR_NAME, supports_bm25
-from store.indexes import ensure_payload_indexes
+from store.indexes import ensure_payload_indexes, ensure_text_index
 from store.meta import META_VECTOR, make_meta_point, meta_point_id
 
 
@@ -142,6 +142,8 @@ class QdrantWriter:
                 vectors_config=VectorParams(size=vector_dim, distance=Distance.COSINE),
                 sparse_vectors_config=sparse,
             )
+        # On an empty collection the index costs nothing; it grows with the points.
+        ensure_text_index(self._client, collection)
 
     def _ensure_meta_collection(self) -> None:
         if self._meta_collection not in self.collection_names():
@@ -385,6 +387,10 @@ class QdrantWriter:
             self._client.create_payload_index(
                 collection_name=collection, field_name=name, field_schema=schema, wait=True
             )
+
+    def ensure_text_index(self, collection: str) -> bool:
+        """The full-text index on the chunk text of an existing collection."""
+        return ensure_text_index(self._client, collection)
 
     # ── reads for probes and reporting ───────────────────────────────────────
 

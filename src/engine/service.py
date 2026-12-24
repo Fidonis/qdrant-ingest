@@ -60,6 +60,10 @@ FEATURES: tuple[str, ...] = (
     "change_events",
     "graph_sources",
     "imap_source",
+    "archives",
+    "sections",
+    "text_index",
+    "duplicates",
 )
 
 DOCUMENT_ORDERS = ("path", "recent")

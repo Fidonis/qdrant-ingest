@@ -12,6 +12,19 @@ based on merged pull requests; this file mirrors the published releases.
 
 <!-- Updated automatically by release-drafter as PRs are merged to `main`. -->
 
+### Added
+- `expand_archives` indexes the files inside a ZIP archive as documents of
+  their own, with the rights of the archive. Entries, unpacked size and
+  compression ratio are limited (`QI_ARCHIVE_MAX_ENTRIES`,
+  `QI_ARCHIVE_MAX_BYTES`, `QI_ARCHIVE_MAX_RATIO`).
+- The payload field `section` names the headings a chunk of markdown stands
+  under. Chunks and vectors do not change.
+- A full-text index with phrase matching on the chunk text of every collection
+  the ingester creates; `target.text_index: true` adds it to an existing one.
+- The quality flag `partial` for documents the extractor could only read in
+  part. With `review: flagged` such new documents now wait for approval.
+- `GET /v1/jobs/{id}/duplicates` lists texts a collection holds more than once.
+
 ## [1.4.0] - 2026-12-23
 
 A feature release, the first after 1.1.3; the versions 1.2.0 and 1.3.0 were
