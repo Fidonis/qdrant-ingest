@@ -151,7 +151,7 @@ jobs:
 | `description` | `""` | free text |
 | `source` | — | see below |
 | `filters` | `{}` | `include` / `exclude` globs, `max_file_bytes` |
-| `target` | — | `collection`, `connection` (**required** — a name from `connections.yaml`), `acl_tags`, `acl_users`, `acl_groups`, `acl_rules`, `extra_payload`, `hybrid`; see [Access fields](#access-fields) and [Hybrid retrieval](#hybrid-retrieval) |
+| `target` | — | `collection`, `connection` (**required** — a name from `connections.yaml`), `acl_tags`, `acl_users`, `acl_groups`, `acl_rules`, `extra_payload`, `hybrid`, `text_index`; see [Access fields](#access-fields), [Hybrid retrieval](#hybrid-retrieval) and [Full-text index](#full-text-index) |
 | `mode` | — | `full`, `append`, or `upsert`, see [modes.md](modes.md) |
 | `full_scope` | `job` | `job` or `collection` (full runs only) |
 | `append_probe` | `auto` | `auto`, `state`, or `qdrant` (append runs only) |
@@ -162,6 +162,7 @@ jobs:
 | `safety` | `{}` | `max_delete_ratio`, `empty_source_guard` |
 | `mcp_allow_full` | `false` | may an assistant trigger a full run for this job |
 | `expand_embedded` | `false` | index mail attachments as separate documents |
+| `expand_archives` | `false` | index the files inside a ZIP archive as separate documents; see [Archives](#archives) |
 | `source_template` | `{scheme}://{label}/{rel_path}` | shape of the payload `source` |
 | `review` | `off` | `off`, `new` or `flagged`: whether new documents wait for approval before they are indexed; see [curation.md](curation.md) |
 | `document_metadata` | `[]` | `date`, `author`: document properties written as payload fields; see [Document date and author](#document-date-and-author) |
@@ -437,6 +438,61 @@ consumer that filters on it should be one that may see it.
 Setting or changing `document_metadata` re-indexes the job on the next run, like
 a change of `chunking`. While one of the options is on, `extra_payload` may not
 use the field names it writes; without it the names stay free.
+
+## Archives
+
+```yaml
+expand_archives: true
+```
+
+Every file inside a `.zip` becomes a document of its own under
+`<archive>!<path in the archive>`, extracted and chunked like a file of its
+type. `filters.include` has to admit the archive itself; `filters.exclude`
+applies to its files as well, matched against `<archive path>/<path in the archive>`.
+
+- The files carry the **rights of the archive**: `acl_rules` match the folder
+  the archive lies in, never a folder inside it.
+- When an archive changes, only the files whose content changed are embedded
+  again; a file that is gone from it is removed from the index. The same
+  happens to all of them when the archive vanishes or the option is switched off.
+- `review: new` holds a new archive back as a whole. `review: flagged` holds back
+  single files with a quality flag.
+- An archive inside an archive is not unpacked. Encrypted or damaged files,
+  links, files above `max_file_bytes` and names that are no plain relative path
+  are left out, each with a warning in the run log.
+
+An archive is refused as a whole, and what was indexed of it before stays, when
+it exceeds a limit of the service:
+
+| Variable | Default | Limit |
+|---|---|---|
+| `QI_ARCHIVE_MAX_ENTRIES` | `5000` | entries in the archive |
+| `QI_ARCHIVE_MAX_BYTES` | `2147483648` | bytes of all files unpacked |
+| `QI_ARCHIVE_MAX_RATIO` | `100` | unpacked size in relation to the archive, checked above 50 MiB unpacked |
+
+One file at a time is unpacked, below `.archives` in the cache directory.
+
+## Sections
+
+Chunks of markdown, read directly or converted by docling, carry the payload
+field `section`: the headings the start of the chunk stands under, joined with
+` > ` (`Manual > Safety > Gloves`). Together with `page_start` it tells where
+in a document a passage is. The field is no option and changes neither chunks
+nor vectors: documents indexed before gain it when they change or at the next
+`full` run. Text before the first heading has none.
+
+## Full-text index
+
+A collection the ingester creates or rebuilds gets a full-text index on the
+chunk text. The keyword search of qdrant-mcp-rbac then finds whole words in any
+order, regardless of case, and can look for an exact phrase (Qdrant 1.15 or
+later). Without the index
+the same search only finds the exact character sequence.
+
+A collection that exists without the index keeps working as before. Set
+`target.text_index: true` in one of its jobs to add it; the next run builds it
+over all points, which takes time and memory on a large collection. An index
+that is there is never replaced.
 
 ## Source types
 

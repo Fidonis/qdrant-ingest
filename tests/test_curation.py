@@ -322,3 +322,38 @@ def test_a_run_removes_what_it_indexed_while_the_document_was_blocked(
 
     assert engine.sources_in_qdrant() == set()
     assert engine.state.get_document("job-a", SOURCE_A) is None
+
+
+def test_a_document_read_in_part_is_flagged_and_indexed(engine: EngineHarness) -> None:
+    engine.tika.set_response(
+        "report.docx",
+        [
+            {
+                "X-TIKA:content": PROSE,
+                "Content-Type": "application/msword",
+                "X-TIKA:EXCEPTION:embedded_exception": (
+                    "org.example.ParseException: broken table\n\tat org.example.Parser"
+                ),
+            }
+        ],
+    )
+    engine.write_doc("report.docx", "binary")
+    engine.runner.run_job(engine.local_job(), "manual_rest")
+
+    source = "local://docs/report.docx"
+    quality = engine.state.quality_of("job-a", [source])[source]
+    assert quality["flags"] == ["partial"]
+    assert "broken table" in quality["detail"]
+    # The stack trace stays out of the record.
+    assert "org.example.Parser" not in quality["detail"]
+    assert source in engine.sources_in_qdrant()
+
+
+def test_a_warning_of_the_extractor_is_no_flag() -> None:
+    processed = ProcessedFile(
+        status="ok",
+        text=PROSE,
+        format_class="document",
+        problems=["X-TIKA:EXCEPTION:warn: a font was replaced"],
+    )
+    assert assess(processed).flags == []

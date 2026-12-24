@@ -240,7 +240,8 @@ The class is not written into the point payloads.
 | web | `.html .htm .xml` | Tika | paragraph window |
 | email | `.eml .msg` | Tika | body; attachments with `expand_embedded` |
 | image | `.png .jpg .jpeg .tiff` | Tika OCR (`-full` only) | paragraph window |
-| archive | `.zip .tar .7z` | not ingested | — |
+| archive | `.zip` | its files, each by its own class, with [`expand_archives`](jobs-yaml.md#archives); otherwise not ingested | per file |
+| archive | `.tar .7z` | not ingested | — |
 
 A PDF is requested from Tika as `/rmeta/xml` instead of `/rmeta/text`: the
 same parse as XHTML, in which every page is a `<div class="page">`. The text

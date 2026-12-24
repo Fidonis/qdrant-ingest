@@ -254,7 +254,8 @@ is free; `/metrics` follows `QI_METRICS_AUTH`.
 | POST | `/v1/jobs/{id}/pause` · `/resume` | runtime-only scheduling switch |
 | GET | `/v1/jobs/{id}/preview` | what a run would ingest, without running (`limit`) |
 | GET | `/v1/jobs/{id}/documents` | the documents a job tracks and what happened to each (`status`, `q`, `run_id`, `order`, `limit`, `offset`) |
-| GET | `/v1/jobs/{id}/quality` | documents whose extraction looks empty, scanned or garbled ([curation](docs/curation.md)) |
+| GET | `/v1/jobs/{id}/quality` | documents whose extraction looks empty, scanned, garbled or incomplete ([curation](docs/curation.md)) |
+| GET | `/v1/jobs/{id}/duplicates` | texts of the job the collection holds more than once ([curation](docs/curation.md#duplicates)) |
 | POST | `/v1/jobs/{id}/review` | approve or reject documents waiting for review (`sources`, `decision`, `by`, `reason`) |
 | GET · POST · DELETE | `/v1/jobs/{id}/blocks` | the block list: documents removed from the index that no run brings back |
 | GET | `/v1/outbox` | change events waiting for delivery and the ones that failed ([change events](docs/change-events.md)) |

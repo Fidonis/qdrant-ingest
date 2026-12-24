@@ -29,6 +29,7 @@ from catalog.schema import ACCESS_FIELDS, FiltersConfig, JobConfig, LocalSource
 from chunk import chunk_paragraphs
 from chunk.cap import cap_chunks, halve
 from chunk.pages import page_ranges
+from chunk.sections import section_paths
 from config import Settings
 from embed.client import (
     EmbedderProtocol,
@@ -40,6 +41,7 @@ from engine.changes import ChangeRecorder
 from engine.guards import check_vanished_deletion
 from engine.modes import (
     access_sha,
+    archive_params,
     job_params_sha,
     sha256_file,
     sha256_text,
@@ -55,11 +57,20 @@ from extract import (
     TikaError,
     process_file,
 )
+from extract.archive import (
+    ARCHIVE_MEDIA_TYPE,
+    ArchiveError,
+    ArchiveLimits,
+    ArchiveMember,
+    is_archive,
+    read_members,
+)
 from extract.quality import Quality
 from extract.quality import assess as assess_quality
 from extract.tables import apply_table_options, is_table_file
 from rights import DerivedRights, RightsError, derive_job_rights
 from sources import ScannedFile, scan_tree, sync_job
+from sources.filters import path_matches
 from sources.native import NativeItems, is_native, load_items
 from sources.rclone import SyncResult
 from state import DocumentRow, RunRow, StateStore, now_iso
@@ -326,10 +337,13 @@ class JobRunner:
 
         if not dry_run:
             writer.ensure_field_indexes(collection, option_index_fields(job))
+            if job.target.text_index:
+                writer.ensure_text_index(collection)
         base_sha = job_params_sha(job, settings)
         # chunking.table changes the chunks of tables only: other files keep their hash.
         params_sha = with_option_params(base_sha, job, tables=False)
         table_params_sha = with_option_params(base_sha, job)
+        archive_params_sha = archive_params(params_sha, job, settings)
         max_bytes = job.filters.max_file_bytes or settings.max_file_bytes
 
         skipped_blocked = 0
@@ -364,15 +378,18 @@ class JobRunner:
             if mode == "append" and source in known_sources:
                 self._count_append_drift(job, run, file, source)
                 continue
+            name = self._display_name(run, file.rel_path)
+            if job.expand_archives and is_archive(name):
+                file_params_sha = archive_params_sha
+            else:
+                file_params_sha = table_params_sha if is_table_file(name) else params_sha
             seen |= self._process_one(
                 writer,
                 job,
                 run,
                 file,
                 source,
-                table_params_sha
-                if is_table_file(self._display_name(run, file.rel_path))
-                else params_sha,
+                file_params_sha,
                 max_bytes,
                 model,
                 vector_dim,
@@ -630,11 +647,13 @@ class JobRunner:
             return {source}
 
         # Released while it waited for review: index it, even though the file is unchanged.
+        name = self._display_name(run, file.rel_path)
+        expand = job.expand_archives and is_archive(name)
         released = (
             state_row is not None
             and state_row.status == "pending_review"
             and self._released(job, source)
-        )
+        ) or (expand and state_row is not None and self._member_released(job, source))
 
         # Stage 1: same stat and same params — untouched, zero I/O.
         if (
@@ -664,19 +683,55 @@ class JobRunner:
             run.docs_unchanged += 1
             return {source} | self._embedded_sources_in_state(job, source)
 
+        if expand:
+            return self._process_archive(
+                writer, job, run, file, source, params_sha, content_sha, state_row,
+                max_bytes, model, dry_run=dry_run,
+            )  # fmt: skip
+        if is_archive(name) and not dry_run:
+            # expand_archives was switched off: its documents go with it.
+            for member in sorted(self._embedded_sources_in_state(job, source)):
+                self._forget_document(writer, job, run, member)
+        return self._process_content(
+            writer, job, run, file, source, file.rel_path, name, params_sha, content_sha,
+            state_row, model, dry_run=dry_run,
+        )  # fmt: skip
+
+    def _process_content(
+        self,
+        writer: QdrantWriter,
+        job: JobConfig,
+        run: RunRow,
+        file: ScannedFile,
+        source: str,
+        rel_path: str,
+        name: str,
+        params_sha: str,
+        content_sha: str,
+        state_row: DocumentRow | None,
+        model: str,
+        *,
+        dry_run: bool,
+        in_archive: bool = False,
+    ) -> set[str]:
+        """Extract, check and index one document whose content changed.
+
+        ``file`` is a scanned file or a member of an archive; for a member its
+        ``rel_path`` is the archive's, which decides the rights, and ``rel_path``
+        names the member itself.
+        """
+        written_rights = state_row.rights_sha if state_row is not None else None
         try:
             processed = process_file(
                 file.abs_path,
-                self._display_name(run, file.rel_path),
+                name,
                 job.chunking,
                 self._settings,
                 self._tika,
                 extraction=job.extraction,
                 docling=self._docling,
             )
-            processed = apply_table_options(
-                processed, self._display_name(run, file.rel_path), job.chunking
-            )
+            processed = apply_table_options(processed, name, job.chunking)
         except (TikaError, DoclingError) as exc:
             run.docs_failed += 1
             if not dry_run:
@@ -689,6 +744,7 @@ class JobRunner:
                     params_sha,
                     content_sha=content_sha,
                     last_error=str(exc),
+                    rel_path=rel_path,
                     rights_sha=written_rights,
                 )
             self._state.add_event(
@@ -714,6 +770,7 @@ class JobRunner:
                     params_sha,
                     content_sha=content_sha,
                     media_type=processed.media_type,
+                    rel_path=rel_path,
                     rights_sha=written_rights,
                     extraction=processed.extraction,
                 )
@@ -739,6 +796,7 @@ class JobRunner:
                     params_sha,
                     content_sha=content_sha,
                     media_type=processed.media_type,
+                    rel_path=rel_path,
                     rights_sha=written_rights,
                     extraction=processed.extraction,
                 )
@@ -761,7 +819,9 @@ class JobRunner:
             run.docs_unchanged += 1
             return {source} | self._embedded_sources_in_state(job, source)
 
-        if self._waits_for_review(job, state_row, source, quality):
+        # An archive was released as a whole; of its members only flagged ones wait.
+        reviewed = not in_archive or job.review == "flagged"
+        if reviewed and self._waits_for_review(job, state_row, source, quality):
             self._pending[run.run_id] = self._pending.get(run.run_id, 0) + 1
             if not dry_run:
                 self._save_row(
@@ -774,6 +834,7 @@ class JobRunner:
                     content_sha=content_sha,
                     text_sha=text_sha,
                     media_type=processed.media_type,
+                    rel_path=rel_path,
                     rights_sha=written_rights,
                 )
             return {source}
@@ -795,7 +856,7 @@ class JobRunner:
             run,
             file,
             source,
-            file.rel_path,
+            rel_path,
             processed.chunks,
             processed,
             params_sha,
@@ -805,9 +866,165 @@ class JobRunner:
         )
         if indexed and job.expand_embedded and processed.embedded:
             produced |= self._index_embedded(
-                writer, job, run, file, source, processed, params_sha, content_sha, model
+                writer, job, run, file, source, rel_path, processed, params_sha, content_sha,
+                model,
             )
         return produced
+
+    # ── archives ─────────────────────────────────────────────────────────────
+
+    def _member_released(self, job: JobConfig, source: str) -> bool:
+        """Whether a member of an archive waited for review and may be indexed now."""
+        prefix = source + "!"
+        return any(
+            member.startswith(prefix) and self._released(job, member)
+            for member in self._state.sources_with_status(job.id, "pending_review")
+        )
+
+    def _process_archive(
+        self,
+        writer: QdrantWriter,
+        job: JobConfig,
+        run: RunRow,
+        file: ScannedFile,
+        source: str,
+        params_sha: str,
+        content_sha: str,
+        state_row: DocumentRow | None,
+        max_bytes: int,
+        model: str,
+        *,
+        dry_run: bool,
+    ) -> set[str]:
+        """Every file of an archive becomes its own document under ``archive!path``.
+
+        The archive's own row is written last, so a run that stops halfway reads
+        the archive again; members that did not change are not embedded again.
+        """
+        known = self._embedded_sources_in_state(job, source)
+        rights = state_row.rights_sha if state_row is not None else None
+
+        if self._waits_for_review(job, state_row, source, Quality(flags=[])):
+            self._pending[run.run_id] = self._pending.get(run.run_id, 0) + 1
+            if not dry_run:
+                self._save_row(
+                    job, run, file, source, "pending_review", params_sha,
+                    content_sha=content_sha, media_type=ARCHIVE_MEDIA_TYPE, rights_sha=rights,
+                )  # fmt: skip
+            return {source} | known
+
+        settings = self._settings
+        limits = ArchiveLimits(
+            max_entries=settings.archive_max_entries,
+            max_total_bytes=settings.archive_max_bytes,
+            max_ratio=settings.archive_max_ratio,
+            max_member_bytes=max_bytes,
+        )
+        # Below the cache, which is sized for documents. A label never starts with
+        # a dot, so no job scans it; one run per job uses the folder at a time.
+        workdir = Path(settings.cache_dir) / ".archives" / job.id
+        blocked = self._state.blocked_sources(job.id)
+        base_sha = job_params_sha(job, settings)
+        shown = self._display_name(run, file.rel_path)
+        current: set[str] = set()
+        try:
+            for member in read_members(file.abs_path, workdir, limits):
+                # Excludes apply inside an archive as well. Includes do not: the
+                # archive itself was included, its members have other names.
+                if not path_matches(
+                    FiltersConfig(exclude=job.filters.exclude), f"{shown}/{member.name}"
+                ):
+                    continue
+                member_source = f"{source}!{member.name}"
+                current.add(member_source)
+                current |= {each for each in known if each.startswith(member_source + "!")}
+                if member.path is None:
+                    self._state.add_event(
+                        run.run_id,
+                        "warning",
+                        f"left out of the archive: {member.reason}",
+                        source=member_source,
+                    )
+                    continue
+                if member_source in blocked:
+                    continue
+                current |= self._process_member(
+                    writer, job, run, file, member_source, member, base_sha, model,
+                    dry_run=dry_run,
+                )  # fmt: skip
+        except ArchiveError as exc:
+            run.docs_failed += 1
+            if not dry_run:
+                self._save_row(
+                    job, run, file, source, "failed_extract", params_sha,
+                    content_sha=content_sha, media_type=ARCHIVE_MEDIA_TYPE,
+                    last_error=str(exc), rights_sha=rights,
+                )  # fmt: skip
+            self._state.add_event(run.run_id, "error", str(exc), source=source)
+            return {source} | known | current
+
+        if not dry_run:
+            for gone in sorted(known - current):
+                self._forget_document(writer, job, run, gone)
+            self._save_row(
+                job, run, file, source, "indexed", params_sha,
+                content_sha=content_sha, media_type=ARCHIVE_MEDIA_TYPE,
+                rights_sha=access_sha(self._access_payload(job, run, file.rel_path)),
+            )  # fmt: skip
+        return {source} | current
+
+    def _forget_document(
+        self, writer: QdrantWriter, job: JobConfig, run: RunRow, source: str
+    ) -> None:
+        """Take one document out of the index and the state."""
+        writer.delete_by_source(job.target.collection, job.id, source)
+        self._state.delete_document(job.id, source)
+        run.docs_deleted += 1
+        self.changes.removed(job, run.run_id, source)
+
+    def _process_member(
+        self,
+        writer: QdrantWriter,
+        job: JobConfig,
+        run: RunRow,
+        file: ScannedFile,
+        source: str,
+        member: ArchiveMember,
+        base_sha: str,
+        model: str,
+        *,
+        dry_run: bool,
+    ) -> set[str]:
+        assert member.path is not None
+        params_sha = with_option_params(base_sha, job, tables=is_table_file(member.name))
+        content_sha = sha256_file(member.path)
+        row = self._state.get_document(job.id, source)
+        settled = row is not None and (
+            row.status == "indexed"
+            or row.status.startswith("skipped_")
+            or (row.status == "pending_review" and not self._released(job, source))
+        )
+        if (
+            row is not None
+            and settled
+            and row.params_sha == params_sha
+            and row.content_sha == content_sha
+        ):
+            if row.status == "pending_review":
+                self._pending[run.run_id] = self._pending.get(run.run_id, 0) + 1
+            else:
+                run.docs_unchanged += 1
+            return {source}
+        content = ScannedFile(
+            rel_path=file.rel_path,
+            abs_path=member.path,
+            size=member.size,
+            mtime_ns=file.mtime_ns,
+        )
+        return self._process_content(
+            writer, job, run, content, source, f"{file.rel_path}!{member.name}", member.name,
+            params_sha, content_sha, row, model, dry_run=dry_run, in_archive=True,
+        )  # fmt: skip
 
     def _index_document(
         self,
@@ -886,6 +1103,8 @@ class JobRunner:
         # Over the chunks that are really written, so a chunk split further on
         # the way still gets its own pages.
         pages = page_ranges(processed.text, processed.page_starts or [], chunks)
+        has_headings = processed.format_class == "markdown" or processed.extraction == "docling"
+        sections = section_paths(processed.text, chunks) if has_headings else [None] * len(chunks)
         points = []
         for index, (chunk, vector) in enumerate(zip(chunks, vectors, strict=True)):
             payload: dict[str, object] = {
@@ -912,6 +1131,9 @@ class JobRunner:
             page = pages[index]
             if page is not None:
                 payload["page_start"], payload["page_end"] = page
+            section = sections[index]
+            if section is not None:
+                payload["section"] = section
             payload.update(access)
             payload.update(extras[index])
             payload.update(job.target.extra_payload)
@@ -1040,6 +1262,7 @@ class JobRunner:
         run: RunRow,
         file: ScannedFile,
         parent_source: str,
+        parent_path: str,
         processed: ProcessedFile,
         params_sha: str,
         content_sha: str,
@@ -1074,7 +1297,7 @@ class JobRunner:
                 run,
                 file,
                 embedded_source,
-                f"{file.rel_path}!{embedded.name}",
+                f"{parent_path}!{embedded.name}",
                 chunks,
                 sub,
                 params_sha,

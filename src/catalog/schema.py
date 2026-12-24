@@ -438,6 +438,9 @@ class TargetConfig(_StrictModel):
     # retrieval. A property of the collection: it is set when the collection is
     # created, and every job serving the collection must agree on it.
     hybrid: bool = False
+    # Add the full-text index to a collection that exists without one. A
+    # collection the ingester creates always gets it.
+    text_index: bool = False
 
     @field_validator("acl_rules")
     @classmethod
@@ -602,6 +605,9 @@ class JobConfig(_StrictModel):
     safety: SafetyConfig = Field(default_factory=SafetyConfig)
     mcp_allow_full: bool = False
     expand_embedded: bool = False
+    # Index the files inside a ZIP archive as documents of their own. Off, an
+    # archive is skipped as unsupported.
+    expand_archives: bool = False
     source_template: str = "{scheme}://{label}/{rel_path}"
     # Document properties written as filterable payload fields: `date` becomes
     # document_date, `author` document_author (the sender of a mail).

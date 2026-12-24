@@ -72,6 +72,18 @@ def job_params_sha(job: JobConfig, settings: Settings) -> str:
     return sha256_bytes("|".join(parts).encode("utf-8"))
 
 
+def archive_params(params_sha: str, job: JobConfig, settings: Settings) -> str:
+    """``params_sha`` of an archive that is expanded: it is read again once the
+    limits change, which may have refused it, or the excludes its members obey."""
+    options = (
+        *job.filters.exclude,
+        settings.archive_max_entries,
+        settings.archive_max_bytes,
+        settings.archive_max_ratio,
+    )
+    return sha256_bytes(f"{params_sha}|archive={options}".encode())
+
+
 def access_sha(access: Mapping[str, object]) -> str | None:
     """Hash of a document's access fields; None when it has none.
 
