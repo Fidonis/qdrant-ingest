@@ -33,6 +33,10 @@ based on merged pull requests; this file mirrors the published releases.
   end. A run that fails or is stopped leaves the collection as it was. Qdrant
   needs room for both. The state database moves to schema version 7.
 
+### Fixed
+- Two jobs that start at the same time on a new Qdrant no longer fail with
+  `409 Conflict` when both create `_collection_meta` or the same collection.
+
 ## [1.4.0] - 2026-12-23
 
 A feature release, the first after 1.1.3; the versions 1.2.0 and 1.3.0 were

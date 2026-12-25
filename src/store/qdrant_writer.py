@@ -14,6 +14,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any
 
 from qdrant_client import QdrantClient
+from qdrant_client.http.exceptions import UnexpectedResponse
 from qdrant_client.models import (
     Distance,
     Document,
@@ -152,10 +153,24 @@ class QdrantWriter:
 
     def _ensure_meta_collection(self) -> None:
         if self._meta_collection not in self.collection_names():
-            self._client.create_collection(
-                collection_name=self._meta_collection,
-                vectors_config=VectorParams(size=1, distance=Distance.COSINE),
+            self._unless_made(
+                lambda: self._client.create_collection(
+                    collection_name=self._meta_collection,
+                    vectors_config=VectorParams(size=1, distance=Distance.COSINE),
+                )
             )
+
+    @staticmethod
+    def _unless_made(create: Callable[[], object]) -> bool:
+        """Create a collection; False when another writer (a second job, the manager, the
+        search server) made it between the look and the call."""
+        try:
+            create()
+        except UnexpectedResponse as exc:
+            if exc.status_code != 409:
+                raise
+            return False
+        return True
 
     def ensure_collection(
         self, collection: str, vector_dim: int, embedding_model: str, *, hybrid: bool = False
@@ -165,9 +180,10 @@ class QdrantWriter:
             self.check_hybrid_support()
         self._ensure_meta_collection()
 
-        if collection not in self.collection_names():
-            self._create(collection, vector_dim, hybrid)
-        else:
+        made = collection not in self.collection_names() and self._unless_made(
+            lambda: self._create(collection, vector_dim, hybrid)
+        )
+        if not made:
             existing_dim = self.collection_dimension(collection)
             if existing_dim != vector_dim:
                 raise DimensionMismatchError(
