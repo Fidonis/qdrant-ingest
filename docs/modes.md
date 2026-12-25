@@ -23,7 +23,10 @@ ensure_collection()           # dimension check, meta check, payload indexes
 
 if full_scope == "collection":
     refuse if other active jobs serve this collection (unless forced)
-    delete + recreate the collection, forget its state rows
+    if model, dimension or hybrid differ from the collection:
+        build in a staging collection, then switch (see below)
+    else:
+        forget the collection's state rows; points are overwritten in place
 else:                         # full_scope == "job" (default)
     forget this job's state rows, so every document re-extracts
 
@@ -50,6 +53,42 @@ Properties:
 - `full_scope: collection` with a different `embedding.model` is the intended
   way to change a collection's model: only that path recreates the collection
   with a new dimension and rewrites `_collection_meta`.
+
+### Changing the model without an empty collection
+
+Qdrant cannot change the dimension or the sparse vector of a collection, and
+vectors of two models do not compare. When one of them changes, a run with
+`full_scope: collection` builds the new points next to the searched ones:
+
+```text
+create _rebuild_<hash> with the new dimension; set the state rows aside
+every document: extract → chunk → embed → write to _rebuild_<hash>
+switch: recreate the collection, rewrite _collection_meta,
+        copy the points with their vectors, remove _rebuild_<hash>
+```
+
+- **Search keeps working while documents are embedded**, on the old points and
+  with the old model. Only during the switch are results incomplete. It copies
+  finished vectors and embeds nothing; 20,000 points of 1,024 dimensions took 13
+  seconds on a small virtual machine.
+- **A run that fails or is stopped changes nothing.** The staging collection is
+  removed and the state rows come back. A stopped rebuild starts over. As long
+  as the job names the new model, its `append` and `upsert` runs are refused, as
+  before a rebuild; with the old model configured again they continue.
+- **A switch that is cut short is finished** by the next start or the next run
+  on the collection, without embedding again.
+- **Decisions made meanwhile hold.** A blocked document leaves the searched
+  points at once and is left out of the switch. Rights that changed before the
+  run are written to the searched points before the first document is embedded.
+- A rebuild that ends without a single point does not replace a collection that
+  has some (`aborted_guard`), unless the run is forced.
+- Qdrant holds the collection twice for the duration: plan for the space.
+
+The collection keeps its name instead of becoming a Qdrant alias: grants and the
+metadata record name it, and a listing of collections does not contain aliases.
+Names starting with `_rebuild_` belong to the ingester. Such a collection carries
+the data class of the collection it replaces, and like every collection it is
+readable only with a grant, so only holders of global rights can see it.
 
 `_collection_meta` is never deleted — it lives in its own collection and is
 rewritten idempotently at the end of every successful run. The rewrite sets

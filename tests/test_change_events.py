@@ -303,3 +303,37 @@ def test_the_outbox_view_reports_a_bad_configuration(api: ApiHarness) -> None:
 
     assert view["enabled"] is False
     assert "base64" in view["problem"] or "32 bytes" in view["problem"]
+
+
+def test_a_rebuild_announces_its_changes_only_once_they_are_searchable(
+    engine: EngineHarness,
+) -> None:
+    _enable(engine)
+    engine.write_doc("a.md", "# A\n\nOne.")
+    b = engine.write_doc("b.md", "# B\n\nTwo.")
+    c = engine.write_doc("c.md", "# C\n\nThree.")
+    engine.runner.run_job(engine.local_job(), "manual_rest")
+    _clear(engine)
+
+    b.write_text("# B\n\nTwo, rewritten.", encoding="utf-8")
+    c.unlink()
+    engine.write_doc("d.md", "# D\n\nFour.")
+    engine.embeddings.dimension = 4
+    rebuild = engine.local_job(
+        mode="full", full_scope="collection", embedding={"model": "model-b"}
+    )
+
+    before = len(engine.embeddings.texts_embedded)
+    engine.embeddings.fail_after_texts = before + 2
+    assert engine.runner.run_job(rebuild, "manual_rest").status == "failed"
+    assert _outbox(engine) == []  # nothing of it became searchable
+
+    engine.embeddings.fail_after_texts = None
+    assert engine.runner.run_job(rebuild, "manual_rest").status == "success"
+    assert _types(engine) == sorted(
+        [
+            ("document.added", _doc("d.md")),
+            ("document.removed", _doc("c.md")),
+            ("document.updated", _doc("b.md")),
+        ]
+    )

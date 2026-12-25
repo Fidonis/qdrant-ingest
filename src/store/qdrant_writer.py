@@ -10,7 +10,8 @@ store/ids.py for why that is load-bearing.
 """
 
 import time
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from typing import Any
 
 from qdrant_client import QdrantClient
 from qdrant_client.models import (
@@ -85,6 +86,10 @@ class QdrantWriter:
     @property
     def client(self) -> QdrantClient:
         return self._client
+
+    @property
+    def meta_collection(self) -> str:
+        return self._meta_collection
 
     # ── readiness ────────────────────────────────────────────────────────────
 
@@ -300,6 +305,47 @@ class QdrantWriter:
     def delete_collection(self, collection: str) -> None:
         if collection in self.collection_names():
             self._client.delete_collection(collection_name=collection)
+
+    def copy_indexes(self, source: str, target: str) -> None:
+        """Give ``target`` the payload indexes of ``source`` it does not have yet."""
+        present = self.payload_index_fields(target)
+        schema = getattr(self._client.get_collection(source), "payload_schema", None) or {}
+        for name, info in schema.items():
+            if name not in present:
+                self._client.create_payload_index(
+                    collection_name=target,
+                    field_name=name,
+                    field_schema=PayloadSchemaType(getattr(info, "data_type", info)),
+                    wait=True,
+                )
+
+    def copy_points(
+        self,
+        source: str,
+        target: str,
+        wanted: Callable[[Mapping[str, Any]], bool],
+        batch_size: int = 256,
+    ) -> int:
+        """Copy the points whose payload is ``wanted``, vectors included."""
+        copied = 0
+        offset = None
+        while True:
+            page, offset = self._client.scroll(
+                collection_name=source,
+                limit=batch_size,
+                offset=offset,
+                with_payload=True,
+                with_vectors=True,
+            )
+            points = [
+                PointStruct(id=point.id, vector=point.vector, payload=point.payload)  # type: ignore[arg-type]
+                for point in page
+                if wanted(point.payload or {})
+            ]
+            self.upsert_points(target, points)
+            copied += len(points)
+            if offset is None:
+                return copied
 
     # ── writes and deletes ───────────────────────────────────────────────────
 

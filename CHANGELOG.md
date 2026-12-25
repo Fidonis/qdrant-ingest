@@ -25,6 +25,14 @@ based on merged pull requests; this file mirrors the published releases.
   part. With `review: flagged` such new documents now wait for approval.
 - `GET /v1/jobs/{id}/duplicates` lists texts a collection holds more than once.
 
+### Changed
+- A full run with `full_scope: collection` no longer empties the collection
+  before it embeds. With an unchanged model the points are overwritten in place;
+  for another model, dimension or `hybrid` the new points are built in a
+  collection of their own (`_rebuild_<hash>`) and replace the old ones at the
+  end. A run that fails or is stopped leaves the collection as it was. Qdrant
+  needs room for both. The state database moves to schema version 7.
+
 ## [1.4.0] - 2026-12-23
 
 A feature release, the first after 1.1.3; the versions 1.2.0 and 1.3.0 were
