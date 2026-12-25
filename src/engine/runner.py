@@ -49,6 +49,7 @@ from engine.modes import (
 )
 from engine.options import option_payloads
 from engine.progress import DEFAULT_INTERVAL, ProgressFlusher
+from engine.rebuild import Rebuilds
 from extract import (
     DoclingClient,
     DoclingError,
@@ -138,6 +139,9 @@ class JobRunner:
         self._pending: dict[str, int] = {}
         # Off unless QI_EVENTS_TARGET_URL is set; then every change is recorded.
         self.changes = ChangeRecorder(settings, state)
+        self.rebuilds = Rebuilds(state, lambda: self.changes)
+        # Where a run that rebuilds its collection writes to, per run id.
+        self._staging: dict[str, str] = {}
         # Per-document fields of a native source (sources.native), per run id.
         self._run_items: dict[str, NativeItems] = {}
 
@@ -209,6 +213,9 @@ class JobRunner:
             CORRELATION_ID.reset(correlation)
             self._run_rights.pop(run.run_id, None)
             self._run_items.pop(run.run_id, None)
+            self._staging.pop(run.run_id, None)
+            # Only a rebuild the run did not switch to: what was searched stays.
+            self.rebuilds.abandon(run.run_id)
 
         self._data_classes.pop(run.run_id, None)
         if run.status == "running":
@@ -289,6 +296,11 @@ class JobRunner:
                 log.warning("[%s] rights: %s", job.id, message)
                 self._state.add_event(run.run_id, "warning", f"rights: {message}")
 
+        if not dry_run:
+            # Before anything is written: a switch that was cut short still replaces
+            # the points of the collection.
+            self.rebuilds.settle(writer, collection, job)
+
         # Phase 2: embedding probe and collection preparation.
         assert job.embedding.model is not None  # guaranteed by the loader
         model = job.embedding.model
@@ -306,16 +318,30 @@ class JobRunner:
         if not dry_run:
             self.changes.begin(job, run.run_id, full=mode == "full")
 
+        live = writer
+        rebuilds = False
         if not dry_run:
-            if mode == "full" and scope == "collection":
-                # The supported way to change a collection's model/dimension.
-                writer.recreate_collection(collection, vector_dim, hybrid=job.target.hybrid)
-                self._state.delete_documents_for_collection(collection)
-                writer.upsert_meta(collection, model, vector_dim)
-            elif mode == "full":
-                # Forget job state so every document re-extracts and re-embeds.
-                self._state.delete_documents_for_job(job.id)
-            writer.ensure_collection(collection, vector_dim, model, hybrid=job.target.hybrid)
+            whole = mode == "full" and scope == "collection"
+            rebuilds = whole and self.rebuilds.needed(
+                writer, collection, vector_dim, model, hybrid=job.target.hybrid
+            )
+            if rebuilds:
+                # The supported way to change a collection's model/dimension: built
+                # next to the searched one, which stays until the switch.
+                self.changes.hold(run.run_id)
+                staged = self.rebuilds.begin(writer, job, run, model, vector_dim)
+                self._staging[run.run_id] = staged.staging
+                writer = staged
+            else:
+                # Forget the state so every document re-extracts and re-embeds. Points
+                # are overwritten in place, and the sweep removes the rest.
+                if whole:
+                    self._state.delete_documents_for_collection(collection)
+                elif mode == "full":
+                    self._state.delete_documents_for_job(job.id)
+                writer.ensure_collection(collection, vector_dim, model, hybrid=job.target.hybrid)
+                if whole:
+                    writer.ensure_text_index(collection)
 
         # Phase 3: scan.
         scan_root = (
@@ -333,6 +359,8 @@ class JobRunner:
             # Before any document is written: a provider that fails fails the run,
             # it never falls back to rights the job did not derive.
             self._derive_rights(job, run, files, dry_run=dry_run)
+        if rebuilds:
+            self._reconcile_searched(live, job, run, files)
         progress.phase("embedding")
 
         if not dry_run:
@@ -416,13 +444,23 @@ class JobRunner:
             self._delete_vanished(writer, job, run, collection, seen, force)
             if run.status != "running":
                 return
-        if mode == "full" and not dry_run:
+        if rebuilds:
+            if not force and live.count_points(collection) and not writer.count_points(collection):
+                run.status = "aborted_guard"
+                run.error = (
+                    f"the rebuild of '{collection}' holds no points, so the collection "
+                    "stays as it is; re-run with force to replace it all the same"
+                )
+                self._state.add_event(run.run_id, "error", run.error)
+                return
+            self.rebuilds.switch(live, job, run)
+        elif mode == "full" and not dry_run:
             sweep_job = None if scope == "collection" else job.id
             writer.sweep_stale(collection, run.run_id, sweep_job)
             self.changes.swept(job, run.run_id)
 
         if not dry_run:
-            writer.upsert_meta(collection, model, vector_dim)
+            live.upsert_meta(collection, model, vector_dim)
 
     def _derive_rights(
         self, job: JobConfig, run: RunRow, files: Sequence[ScannedFile], *, dry_run: bool
@@ -434,6 +472,34 @@ class JobRunner:
         self._run_rights[run.run_id] = rights
         if not dry_run:
             self._state.save_job_rights(job.id, run.run_id, rights.as_dict())
+
+    def _reconcile_searched(
+        self, live: QdrantWriter, job: JobConfig, run: RunRow, files: Sequence[ScannedFile]
+    ) -> None:
+        """Bring the rights of the points searched during a rebuild up to date.
+
+        They stay searchable for as long as the rebuild takes, so a right withdrawn
+        before it must not hold until the switch.
+        """
+        paths = {job.source_uri(file.rel_path): file.rel_path for file in files}
+        stale: dict[str, tuple[str | None, list[str]]] = {}
+        for row in self._state.parked_documents(job.id):
+            # An embedded document has the rights of the file it is in; the name of
+            # that file may contain the separator itself.
+            owner = row.source
+            while owner not in paths and "!" in owner:
+                owner = owner.rsplit("!", 1)[0]
+            if owner not in paths:
+                continue
+            sha = access_sha(self._access_payload(job, run, paths[owner]))
+            if row.rights_sha != sha:
+                stale.setdefault(paths[owner], (sha, []))[1].append(row.source)
+        managed = (*ACCESS_FIELDS, *getattr(job.source, "item_fields", ()))
+        for rel_path, (sha, sources) in stale.items():
+            access = self._access_payload(job, run, rel_path)
+            live.set_access(job.target.collection, job.id, sources, access, managed)
+            self._state.set_parked_rights(job.id, sources, sha)
+            self._access_updates[run.run_id] = self._access_updates.get(run.run_id, 0) + 1
 
     def _access_payload(self, job: JobConfig, run: RunRow, rel_path: str) -> dict[str, Any]:
         """The fields of a file that change without re-embedding.
@@ -1383,7 +1449,7 @@ class JobRunner:
         self._state.upsert_document(
             DocumentRow(
                 job_id=job.id,
-                collection=job.target.collection,
+                collection=self._staging.get(run.run_id, job.target.collection),
                 source=source,
                 rel_path=rel_path or file.rel_path,
                 size=file.size,

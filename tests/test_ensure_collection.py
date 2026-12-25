@@ -1,7 +1,11 @@
 """Collection lifecycle: creation, dimension and model checks, indexes."""
 
+from typing import Any
+
+import httpx
 import pytest
 from qdrant_client import QdrantClient
+from qdrant_client.http.exceptions import UnexpectedResponse
 
 from store import DimensionMismatchError, ModelMismatchError, QdrantWriter
 from store.indexes import PAYLOAD_INDEX_FIELDS, TEXT_FIELD
@@ -32,6 +36,40 @@ def test_ensure_is_idempotent() -> None:
     writer.upsert_meta("col-a", "model-x", 768)
     writer.ensure_collection("col-a", 768, "model-x")
     assert fake.collections["col-a"]["dim"] == 768
+
+
+class _OtherWriterIsFaster(FakeQdrant):
+    """Another writer creates every collection right before this one does."""
+
+    status, dim = 409, 0
+
+    def create_collection(self, collection_name: str, vectors_config: Any, **kw: Any) -> None:
+        if self.status == 409:
+            if self.dim and collection_name != "_collection_meta":
+                vectors_config = vectors_config.model_copy(update={"size": self.dim})
+            super().create_collection(collection_name, vectors_config, **kw)
+        raise UnexpectedResponse(self.status, "x", b"{}", httpx.Headers())
+
+
+def test_a_collection_another_writer_made_meanwhile_is_used() -> None:
+    fake = _OtherWriterIsFaster()
+    _writer(fake).ensure_collection("col-a", 768, "model-x")
+    assert set(fake.collections) == {"col-a", "_collection_meta"}
+    assert fake.collections["col-a"]["indexes"] >= set(PAYLOAD_INDEX_FIELDS)
+
+
+def test_a_collection_made_meanwhile_is_checked_like_any_other() -> None:
+    fake = _OtherWriterIsFaster()
+    fake.dim = 384
+    with pytest.raises(DimensionMismatchError):
+        _writer(fake).ensure_collection("col-a", 768, "model-x")
+
+
+def test_another_answer_than_exists_still_fails() -> None:
+    fake = _OtherWriterIsFaster()
+    fake.status = 507
+    with pytest.raises(UnexpectedResponse):
+        _writer(fake).ensure_collection("col-a", 768, "model-x")
 
 
 def test_dimension_mismatch_names_both_and_the_escape() -> None:

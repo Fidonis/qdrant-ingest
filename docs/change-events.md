@@ -170,5 +170,8 @@ event and moving the ledger happen in one transaction.
   the other jobs on the collection are removed by the sweep but are not
   announced; each is announced as added again when its own job indexes it, if
   its content changed meanwhile.
+- A run that rebuilds the collection for another model announces nothing until
+  the switch: only then can the documents be found. A rebuild that is given up
+  announces nothing.
 - The cleanup of a renamed job's leftovers (`DELETE /v1/orphans/{job_id}`)
   announces nothing.

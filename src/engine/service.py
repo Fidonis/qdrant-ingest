@@ -75,6 +75,7 @@ DOCUMENT_ORDERS = ("path", "recent")
 # a perfectly serving container unhealthy.
 _DEPS_PROBE_INTERVAL = 15.0
 _SANDBOX_SWEEP_INTERVAL = 60.0
+_REBUILD_RETRY_INTERVAL = 15.0
 
 
 # mtime_ns and size of a watched file, None while it does not exist.
@@ -172,6 +173,9 @@ class JobEngine:
                 target=self._poll_config, args=(baseline,), name="config-poll", daemon=True
             )
             self._poll_thread.start()
+        threading.Thread(
+            target=self._settle_rebuilds, name="rebuild-recovery", daemon=True
+        ).start()
         if self.tuning is not None:
             threading.Thread(
                 target=self._sweep_sandboxes, name="sandbox-sweep", daemon=True
@@ -819,6 +823,27 @@ class JobEngine:
             self._deps = probed
             self._deps_checked_at = now_iso()
         return probed
+
+    def _settle_rebuilds(self) -> None:
+        """Once per start and connection, repeated until its Qdrant answers."""
+
+        def job_of(job_id: str) -> JobConfig | None:
+            with contextlib.suppress(UnknownJobError):
+                return self.get_job(job_id)
+            return None
+
+        waiting = set(self._registry.names())
+        while waiting and not self._shutdown.is_set():
+            for name in sorted(waiting):
+                try:
+                    self._locking.settle_rebuilds(self._registry.writer(name), job_of)
+                    waiting.discard(name)
+                except UnknownConnectionError:
+                    waiting.discard(name)
+                except Exception:
+                    log.warning("connection '%s': rebuilds not checked yet", name, exc_info=True)
+            if waiting:
+                self._shutdown.wait(_REBUILD_RETRY_INTERVAL)
 
     def _sweep_sandboxes(self) -> None:
         """Remove expired tuning sandboxes, at startup and then every minute."""

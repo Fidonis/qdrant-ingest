@@ -358,7 +358,8 @@ a search side can fuse both (for example by reciprocal rank fusion).
   set the same value, and Qdrant cannot add or drop the sparse vector of an
   existing collection. Turning it on (or off) for a collection that exists
   fails the run with a message, until one `full` run with
-  `full_scope: collection` rebuilds the collection.
+  `full_scope: collection` rebuilds the collection. The old points stay
+  searchable until the new ones are complete.
 - A job without `hybrid` (or with `false`) writes exactly as before: no sparse
   vector, the same parameter hash, nothing re-embedded. Setting it changes the
   parameter hash, so every document of the job is embedded again.

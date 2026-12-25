@@ -165,6 +165,8 @@ class ChangeRecorder:
             log.error("change events are off: %s", self.problem)
         # Sources a full run indexed, per run id: what its sweep did not remove.
         self._indexed: dict[str, set[str]] = {}
+        # Runs whose points are not searchable yet: announced by reconcile().
+        self._held: set[str] = set()
 
     @property
     def enabled(self) -> bool:
@@ -177,8 +179,27 @@ class ChangeRecorder:
         if full:
             self._indexed[run_id] = set()
 
-    def indexed(self, job: JobConfig, run_id: str, source: str, content_sha: str) -> None:
+    def hold(self, run_id: str) -> None:
+        """Announce nothing of this run until ``reconcile``: it writes elsewhere."""
+        self._held.add(run_id)
+
+    def reconcile(self, job: JobConfig, run_id: str) -> None:
+        """Announce what differs between the last announcements and the state."""
+        self._held.discard(run_id)
         if not self.enabled:
+            return
+        indexed = {
+            row.source: row.content_sha
+            for row in self._state.list_documents(job.id)
+            if row.status == "indexed"
+        }
+        for source, content_sha in indexed.items():
+            self.indexed(job, run_id, source, content_sha)
+        for source in sorted(self._state.ledger_sources(job.id).keys() - indexed.keys()):
+            self.removed(job, run_id, source)
+
+    def indexed(self, job: JobConfig, run_id: str, source: str, content_sha: str) -> None:
+        if not self.enabled or run_id in self._held:
             return
         if run_id in self._indexed:
             self._indexed[run_id].add(source)
@@ -190,7 +211,7 @@ class ChangeRecorder:
 
     def removed(self, job: JobConfig, run_id: str | None, source: str) -> None:
         """A document's points were deleted; announced when it had been announced."""
-        if not self.enabled:
+        if not self.enabled or run_id in self._held:
             return
         previous = self._state.ledger_hash(job.id, source)
         if previous is None:
@@ -207,6 +228,7 @@ class ChangeRecorder:
 
     def forget(self, run_id: str) -> None:
         self._indexed.pop(run_id, None)
+        self._held.discard(run_id)
 
     def _record(
         self,
