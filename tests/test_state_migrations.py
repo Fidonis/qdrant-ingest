@@ -75,7 +75,7 @@ def test_a_v1_database_gains_the_progress_columns_and_keeps_its_runs(tmp_path: P
         store.close()
     conn = sqlite3.connect(db_path)
     try:
-        assert current_version(conn) == LATEST_VERSION == 6
+        assert current_version(conn) == LATEST_VERSION == 7
     finally:
         conn.close()
 
@@ -120,7 +120,7 @@ def test_a_lower_version_arriving_after_a_higher_one_is_still_applied(
     monkeypatch.setattr(
         migrations, "MIGRATIONS", tuple(m for m in full if m[0] not in (4, 5))
     )
-    StateStore(db_path).close()  # 1, 2, 3 and 6 applied
+    StateStore(db_path).close()  # all but 4 and 5 applied
     monkeypatch.setattr(migrations, "MIGRATIONS", full)
 
     StateStore(db_path).close()
@@ -132,8 +132,10 @@ def test_a_lower_version_arriving_after_a_higher_one_is_still_applied(
         assert "job_rights" in tables
         columns = {row[1] for row in conn.execute("PRAGMA table_info(documents)")}
         assert "extraction" in columns
-        assert migrations.applied_versions(conn) == {1, 2, 3, 4, 5, 6}
-        assert current_version(conn) == 6
+        parked = {row[1] for row in conn.execute("PRAGMA table_info(documents_parked)")}
+        assert parked == columns
+        assert migrations.applied_versions(conn) == {1, 2, 3, 4, 5, 6, 7}
+        assert current_version(conn) == 7
     finally:
         conn.close()
 
@@ -153,7 +155,7 @@ def test_a_database_from_before_the_record_counts_its_stored_version(tmp_path: P
 
     conn = sqlite3.connect(db_path)
     try:
-        assert applied_versions(conn) == {1, 2, 3, 4, 5, 6}
+        assert applied_versions(conn) == {1, 2, 3, 4, 5, 6, 7}
         assert current_version(conn) == LATEST_VERSION
     finally:
         conn.close()
@@ -163,7 +165,7 @@ def test_an_unknown_recorded_version_is_refused(tmp_path: Path) -> None:
     db_path = tmp_path / "ingest.db"
     StateStore(db_path).close()
     conn = sqlite3.connect(db_path)
-    conn.execute("INSERT INTO schema_migrations (version) VALUES (7)")
+    conn.execute("INSERT INTO schema_migrations (version) VALUES (8)")
     conn.commit()
     conn.close()
     with pytest.raises(SchemaVersionError):

@@ -10,9 +10,11 @@ store/ids.py for why that is load-bearing.
 """
 
 import time
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from typing import Any
 
 from qdrant_client import QdrantClient
+from qdrant_client.http.exceptions import UnexpectedResponse
 from qdrant_client.models import (
     Distance,
     Document,
@@ -86,6 +88,10 @@ class QdrantWriter:
     def client(self) -> QdrantClient:
         return self._client
 
+    @property
+    def meta_collection(self) -> str:
+        return self._meta_collection
+
     # ── readiness ────────────────────────────────────────────────────────────
 
     def wait_ready(self, retries: int = 30, delay_seconds: float = 3.0) -> bool:
@@ -147,10 +153,24 @@ class QdrantWriter:
 
     def _ensure_meta_collection(self) -> None:
         if self._meta_collection not in self.collection_names():
-            self._client.create_collection(
-                collection_name=self._meta_collection,
-                vectors_config=VectorParams(size=1, distance=Distance.COSINE),
+            self._unless_made(
+                lambda: self._client.create_collection(
+                    collection_name=self._meta_collection,
+                    vectors_config=VectorParams(size=1, distance=Distance.COSINE),
+                )
             )
+
+    @staticmethod
+    def _unless_made(create: Callable[[], object]) -> bool:
+        """Create a collection; False when another writer (a second job, the manager, the
+        search server) made it between the look and the call."""
+        try:
+            create()
+        except UnexpectedResponse as exc:
+            if exc.status_code != 409:
+                raise
+            return False
+        return True
 
     def ensure_collection(
         self, collection: str, vector_dim: int, embedding_model: str, *, hybrid: bool = False
@@ -160,9 +180,10 @@ class QdrantWriter:
             self.check_hybrid_support()
         self._ensure_meta_collection()
 
-        if collection not in self.collection_names():
-            self._create(collection, vector_dim, hybrid)
-        else:
+        made = collection not in self.collection_names() and self._unless_made(
+            lambda: self._create(collection, vector_dim, hybrid)
+        )
+        if not made:
             existing_dim = self.collection_dimension(collection)
             if existing_dim != vector_dim:
                 raise DimensionMismatchError(
@@ -300,6 +321,47 @@ class QdrantWriter:
     def delete_collection(self, collection: str) -> None:
         if collection in self.collection_names():
             self._client.delete_collection(collection_name=collection)
+
+    def copy_indexes(self, source: str, target: str) -> None:
+        """Give ``target`` the payload indexes of ``source`` it does not have yet."""
+        present = self.payload_index_fields(target)
+        schema = getattr(self._client.get_collection(source), "payload_schema", None) or {}
+        for name, info in schema.items():
+            if name not in present:
+                self._client.create_payload_index(
+                    collection_name=target,
+                    field_name=name,
+                    field_schema=PayloadSchemaType(getattr(info, "data_type", info)),
+                    wait=True,
+                )
+
+    def copy_points(
+        self,
+        source: str,
+        target: str,
+        wanted: Callable[[Mapping[str, Any]], bool],
+        batch_size: int = 256,
+    ) -> int:
+        """Copy the points whose payload is ``wanted``, vectors included."""
+        copied = 0
+        offset = None
+        while True:
+            page, offset = self._client.scroll(
+                collection_name=source,
+                limit=batch_size,
+                offset=offset,
+                with_payload=True,
+                with_vectors=True,
+            )
+            points = [
+                PointStruct(id=point.id, vector=point.vector, payload=point.payload)  # type: ignore[arg-type]
+                for point in page
+                if wanted(point.payload or {})
+            ]
+            self.upsert_points(target, points)
+            copied += len(points)
+            if offset is None:
+                return copied
 
     # ── writes and deletes ───────────────────────────────────────────────────
 

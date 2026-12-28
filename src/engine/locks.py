@@ -15,9 +15,11 @@ import uuid
 from collections.abc import Sequence
 
 from catalog.schema import JobConfig
+from engine.rebuild import JobOf
 from engine.runner import FullScope, JobRunner, Mode, ShouldAbort
 from state import RunRow, StateStore, now_iso
 from state.models import RunTrigger
+from store import QdrantWriter
 
 
 class RunRejectedError(Exception):
@@ -85,6 +87,10 @@ class LockingRunner:
     def _collection_lock(self, collection: str) -> _ReadWriteLock:
         with self._registry_lock:
             return self._collection_locks.setdefault(collection, _ReadWriteLock())
+
+    def settle_rebuilds(self, writer: QdrantWriter, job_of: JobOf) -> None:
+        """Finish or remove the rebuilds an earlier process left on a Qdrant."""
+        self._runner.rebuilds.settle_all(writer, job_of)
 
     def active_run_id(self, job_id: str) -> str | None:
         running = self._state.list_runs(job_id=job_id, status="running", limit=1)
