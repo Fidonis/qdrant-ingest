@@ -75,6 +75,9 @@ why.
 | `QI_EMBED_RETRIES` | `3` | retries before a run fails |
 | `QI_EMBED_RPS` | `0` | token-bucket rate limit, `0` disables it |
 | `QI_MAX_FILE_BYTES` | `209715200` | larger files become `skipped_too_large` |
+| `QI_ARCHIVE_MAX_ENTRIES` | `5000` | entries of a ZIP archive a job expands; beyond a limit it is refused ([Archives](jobs-yaml.md#archives)) |
+| `QI_ARCHIVE_MAX_BYTES` | `2147483648` | bytes of all its files unpacked |
+| `QI_ARCHIVE_MAX_RATIO` | `100` | its unpacked size in relation to the archive |
 | `QI_SHEET_ROWS` | `40` | data rows per spreadsheet chunk |
 | `QI_MIN_CHARS_PER_PAGE` | `100` | scanned-PDF heuristic |
 | `QI_LOCK_TIMEOUT` | `60` | seconds to wait for the collection lock |
@@ -414,20 +417,24 @@ run that no longer exists; that is cosmetic.
 ## State database
 
 `ingest.db` below `QI_STATE_DIR` holds the documents a job tracks and the run
-history. Its schema migrates **forward only**: at startup every step above the
-stored version is applied in one transaction, and a database written by a newer
-release is refused instead of read. Going back to an older release therefore
-means restoring the state volume from before the upgrade (or starting with an
-empty one, see the failure scenarios above).
+history. Its schema migrates **forward only**: at startup every step the
+database has not received is applied in one transaction, and a database written
+by a newer release is refused instead of read. If one step fails, none is kept.
+Going back to an older release therefore means restoring the state volume from
+before the upgrade (or starting with an empty one, see the failure scenarios
+above).
 
 | Version | Change |
 |---|---|
 | 1 | `documents`, `runs`, `run_events`, `schema_meta` |
 | 2 | progress columns of a run (`dry_run`, `files_done`, `phase`, `current`) |
 | 3 | `documents.rights_sha`, the access fields last written |
+| 4 | `job_rights`, the rights a rights provider derived at a job's last run |
 | 5 | `documents.extraction`, the extractor of a document (`native`, `tika`, `docling`); `NULL` for rows written before |
+| 6 | `document_quality`, `document_approvals`, `document_blocks`, `change_ledger`, `change_outbox` |
+| 7 | `documents_parked`, the rows of a collection while it is rebuilt |
 
-Version 4 is not used. No step changes `params_sha`, so an upgrade never
+No step changes `params_sha`, so an upgrade never
 re-embeds a document by itself.
 
 ## Tuning the chunking
