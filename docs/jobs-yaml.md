@@ -457,6 +457,8 @@ applies to its files as well, matched against `<archive path>/<path in the archi
   happens to all of them when the archive vanishes or the option is switched off.
 - `review: new` holds a new archive back as a whole. `review: flagged` holds back
   single files with a quality flag.
+- `mode: append` adds files of an archive it has not read and files approved
+  after review; it updates and removes none.
 - An archive inside an archive is not unpacked. Encrypted or damaged files,
   links, files above `max_file_bytes` and names that are no plain relative path
   are left out, each with a warning in the run log.

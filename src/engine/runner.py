@@ -375,11 +375,17 @@ class JobRunner:
                 if not dry_run:
                     self._drop_blocked(writer, job, run, source)
                 continue
-            if mode == "append" and source in known_sources:
+            name = self._display_name(run, file.rel_path)
+            expand = job.expand_archives and is_archive(name)
+            # A file approved inside a known archive is only reached by reading it.
+            if (
+                mode == "append"
+                and source in known_sources
+                and not (expand and self._member_released(job, source))
+            ):
                 self._count_append_drift(job, run, file, source)
                 continue
-            name = self._display_name(run, file.rel_path)
-            if job.expand_archives and is_archive(name):
+            if expand:
                 file_params_sha = archive_params_sha
             else:
                 file_params_sha = table_params_sha if is_table_file(name) else params_sha
@@ -394,6 +400,7 @@ class JobRunner:
                 model,
                 vector_dim,
                 dry_run=dry_run,
+                append=mode == "append",
             )
 
         run.files_done = len(files)
@@ -622,14 +629,28 @@ class JobRunner:
         vector_dim: int,
         *,
         dry_run: bool,
+        append: bool,
     ) -> set[str]:
         """Returns every source this file accounts for (itself + embedded)."""
+        if not dry_run:
+            # A file inside this one, blocked while a run was embedding it.
+            prefix = source + "!"
+            for each in sorted(self._state.blocked_sources(job.id)):
+                if each.startswith(prefix):
+                    self._drop_blocked(writer, job, run, each)
         state_row = self._state.get_document(job.id, source)
         # First, whatever becomes of the file below: a version that fails to
         # extract or embed, or is skipped now, leaves the points of the last good
         # version searchable, and those must not keep rights that were withdrawn.
         if state_row is not None:
             self._reconcile_access(writer, job, run, state_row, file, source, dry_run=dry_run)
+        elif is_archive(self._display_name(run, file.rel_path)):
+            # A first read that broke off leaves files of the archive indexed
+            # while the archive has no row to reach them through.
+            for each in sorted(self._embedded_sources_in_state(job, source)):
+                row = self._state.get_document(job.id, each)
+                if row is not None:
+                    self._reconcile_access(writer, job, run, row, file, each, dry_run=dry_run)
         written_rights = state_row.rights_sha if state_row is not None else None
 
         if file.size > max_bytes:
@@ -686,7 +707,7 @@ class JobRunner:
         if expand:
             return self._process_archive(
                 writer, job, run, file, source, params_sha, content_sha, state_row,
-                max_bytes, model, dry_run=dry_run,
+                max_bytes, model, dry_run=dry_run, append=append,
             )  # fmt: skip
         if is_archive(name) and not dry_run:
             # expand_archives was switched off: its documents go with it.
@@ -895,11 +916,13 @@ class JobRunner:
         model: str,
         *,
         dry_run: bool,
+        append: bool,
     ) -> set[str]:
         """Every file of an archive becomes its own document under ``archive!path``.
 
         The archive's own row is written last, so a run that stops halfway reads
         the archive again; members that did not change are not embedded again.
+        An ``append`` run adds files only: it updates and removes none.
         """
         known = self._embedded_sources_in_state(job, source)
         rights = state_row.rights_sha if state_row is not None else None
@@ -950,7 +973,7 @@ class JobRunner:
                     continue
                 current |= self._process_member(
                     writer, job, run, file, member_source, member, base_sha, model,
-                    dry_run=dry_run,
+                    dry_run=dry_run, append=append,
                 )  # fmt: skip
         except ArchiveError as exc:
             run.docs_failed += 1
@@ -963,14 +986,25 @@ class JobRunner:
             self._state.add_event(run.run_id, "error", str(exc), source=source)
             return {source} | known | current
 
+        if append:
+            current |= known
         if not dry_run:
             for gone in sorted(known - current):
                 self._forget_document(writer, job, run, gone)
-            self._save_row(
-                job, run, file, source, "indexed", params_sha,
-                content_sha=content_sha, media_type=ARCHIVE_MEDIA_TYPE,
-                rights_sha=access_sha(self._access_payload(job, run, file.rel_path)),
-            )  # fmt: skip
+            # After an append run over a changed archive the row keeps the old
+            # state, so that the next upsert run still sees the change.
+            outdated = (
+                append
+                and state_row is not None
+                and state_row.status == "indexed"
+                and state_row.content_sha != content_sha
+            )
+            if not outdated:
+                self._save_row(
+                    job, run, file, source, "indexed", params_sha,
+                    content_sha=content_sha, media_type=ARCHIVE_MEDIA_TYPE,
+                    rights_sha=access_sha(self._access_payload(job, run, file.rel_path)),
+                )  # fmt: skip
         return {source} | current
 
     def _forget_document(
@@ -994,11 +1028,15 @@ class JobRunner:
         model: str,
         *,
         dry_run: bool,
+        append: bool,
     ) -> set[str]:
         assert member.path is not None
         params_sha = with_option_params(base_sha, job, tables=is_table_file(member.name))
         content_sha = sha256_file(member.path)
         row = self._state.get_document(job.id, source)
+        if append and row is not None and row.status == "indexed":
+            run.docs_unchanged += 1
+            return {source}
         settled = row is not None and (
             row.status == "indexed"
             or row.status.startswith("skipped_")

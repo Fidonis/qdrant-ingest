@@ -10,15 +10,24 @@ import re
 
 from chunk.pages import chunk_spans
 
-_HEADING_RE = re.compile(r"^(#{1,6})[ \t]+(.+?)[ \t]*#*[ \t]*$")
+# Nothing but the marker: a pattern that also trims the end of the line takes
+# minutes on the long lines a broken conversion produces.
+_HEADING_RE = re.compile(r"^(#{1,6})[ \t]+(.*)$")
 _FENCE_RE = re.compile(r"^ {0,3}(```+|~~~+)")
 _LINK_RE = re.compile(r"\[([^\]]*)\]\([^)]*\)")
 _SEPARATOR = " > "
 _MAX_TITLE = 160
+# The part of a heading line a title is made of.
+_MAX_RAW = 1000
 
 
 def _title(raw: str) -> str:
-    text = _LINK_RE.sub(r"\1", raw)
+    body = raw.strip(" \t")
+    # A closing run of # stands apart from the title; the one of "C#" does not.
+    open_end = body.rstrip("#")
+    if not open_end or open_end[-1] in " \t":
+        body = open_end.rstrip(" \t")
+    text = _LINK_RE.sub(r"\1", body[:_MAX_RAW])
     text = " ".join(re.sub(r"[*`]+", "", text).split())
     return text if len(text) <= _MAX_TITLE else text[: _MAX_TITLE - 1].rstrip() + "…"
 

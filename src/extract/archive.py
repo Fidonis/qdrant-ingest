@@ -17,19 +17,14 @@ first part of it would look complete without being so.
 import re
 import shutil
 import stat
-import struct
 import unicodedata
 import zipfile
-import zlib
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 ARCHIVE_MEDIA_TYPE = "application/zip"
 
-_EOCD = struct.Struct("<4s4H2LH")
-_EOCD64_LOCATOR = struct.Struct("<4sLQL")
-_EOCD64 = struct.Struct("<4sQ2H2L4Q")
 # A directory entry is 46 bytes plus its name and extra fields; this is what an
 # entry may take on average before the list counts as padded.
 _MAX_ENTRY_BYTES = 1024
@@ -48,6 +43,10 @@ _CLUTTER_FILES = frozenset({".ds_store", "thumbs.db", "desktop.ini"})
 
 class ArchiveError(Exception):
     """The archive as a whole cannot be read, or exceeds a limit."""
+
+
+class _DamagedMemberError(Exception):
+    """One file of the archive cannot be unpacked."""
 
 
 @dataclass(frozen=True)
@@ -75,26 +74,16 @@ def is_archive(rel_path: str) -> bool:
 
 def _check_directory(path: Path, limits: ArchiveLimits) -> None:
     """Refuse an oversized member list before zipfile loads it into memory."""
-    size = path.stat().st_size
     with path.open("rb") as handle:
-        tail_size = min(size, _EOCD.size + 0xFFFF)
-        handle.seek(size - tail_size)
-        tail = handle.read(tail_size)
-        at = tail.rfind(b"PK\x05\x06")
-        if at < 0 or len(tail) - at < _EOCD.size:
-            raise ArchiveError("not a readable zip archive")
-        fields = _EOCD.unpack_from(tail, at)
-        entries, directory = fields[4], fields[5]
-        locator_at = size - tail_size + at - _EOCD64_LOCATOR.size
-        if locator_at >= _EOCD64.size:
-            handle.seek(locator_at)
-            if handle.read(4) == b"PK\x06\x07":
-                # Python reads the zip64 record right in front of its locator.
-                handle.seek(locator_at - _EOCD64.size)
-                record = handle.read(_EOCD64.size)
-                if record[:4] == b"PK\x06\x06":
-                    wide = _EOCD64.unpack(record)
-                    entries, directory = wide[7], wide[8]
+        try:
+            # The reader zipfile itself goes by. A second reading of the end
+            # records disagrees with it for a crafted zip64 archive.
+            record = zipfile._EndRecData(handle)  # type: ignore[attr-defined]
+        except (zipfile.BadZipFile, OSError) as exc:
+            raise ArchiveError(f"not a readable zip archive: {exc}") from exc
+    if not record:
+        raise ArchiveError("not a readable zip archive")
+    entries, directory = record[4], record[5]
     if entries > limits.max_entries:
         raise ArchiveError(f"the archive lists {entries} entries, at most {limits.max_entries}")
     if directory > (limits.max_entries + 1) * _MAX_ENTRY_BYTES:
@@ -143,15 +132,28 @@ def _printable(raw: str) -> str:
 
 
 def _copy(archive: zipfile.ZipFile, info: zipfile.ZipInfo, target: Path, limit: int) -> int:
-    """Unpack one member, counting what really comes out."""
+    """Unpack one member, counting what really comes out.
+
+    Raises _DamagedMemberError for whatever the archive's own data makes the reader
+    or a decompressor raise; an error of writing is none of the archive's.
+    """
     written = 0
-    with archive.open(info) as source, target.open("wb") as sink:
-        while block := source.read(_COPY_BLOCK):
+    try:
+        source = archive.open(info)
+    except Exception as exc:  # noqa: BLE001 - untrusted data, many exception types
+        raise _DamagedMemberError(str(exc)) from exc
+    with source, target.open("wb") as sink:
+        while True:
+            try:
+                block = source.read(_COPY_BLOCK)
+            except Exception as exc:  # noqa: BLE001 - zlib, bz2 and lzma differ
+                raise _DamagedMemberError(str(exc)) from exc
+            if not block:
+                return written
             written += len(block)
             if written > limit:
                 raise ArchiveError(f"'{_printable(info.filename)}' unpacks to more than it states")
             sink.write(block)
-    return written
 
 
 def read_members(path: Path, workdir: Path, limits: ArchiveLimits) -> Iterator[ArchiveMember]:
@@ -211,9 +213,7 @@ def read_members(path: Path, workdir: Path, limits: ArchiveLimits) -> Iterator[A
                 target = workdir / f"{number}{suffix if _SAFE_SUFFIX_RE.match(suffix) else ''}"
                 try:
                     size = _copy(archive, info, target, info.file_size)
-                except (
-                    zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError, RuntimeError,
-                ) as exc:
+                except _DamagedMemberError as exc:
                     target.unlink(missing_ok=True)
                     yield ArchiveMember(
                         name, None, info.file_size, f"it is damaged or not supported: {exc}"

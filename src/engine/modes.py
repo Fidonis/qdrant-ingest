@@ -80,6 +80,7 @@ def archive_params(params_sha: str, job: JobConfig, settings: Settings) -> str:
         settings.archive_max_entries,
         settings.archive_max_bytes,
         settings.archive_max_ratio,
+        job.filters.max_file_bytes or settings.max_file_bytes,
     )
     return sha256_bytes(f"{params_sha}|archive={options}".encode())
 
