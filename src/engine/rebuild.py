@@ -4,7 +4,8 @@ Another embedding model, another dimension or a sparse vector switched on or off
 needs a new collection: Qdrant cannot change these of an existing one. A full run
 with ``full_scope: collection`` therefore builds the new points in a staging
 collection. The searched one stays as it is until every document is embedded, and
-a run that fails or is stopped only removes the staging collection.
+a run that fails or is stopped only removes the staging collection. So does a run
+that is not forced and would lose searched documents because they failed.
 
 The switch keeps the collection's name, because grants, the metadata record and
 every reader address it by that name (a Qdrant alias would not show up where they
