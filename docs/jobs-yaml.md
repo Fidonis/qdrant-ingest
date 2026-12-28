@@ -464,8 +464,8 @@ applies to its files as well, matched against `<archive path>/<path in the archi
   links, files above `max_file_bytes` and names that are no plain relative path
   are left out, each with a warning in the run log.
 
-An archive is refused as a whole, and what was indexed of it before stays, when
-it exceeds a limit of the service:
+An archive is refused as a whole when it exceeds a limit of the service. What
+was indexed of it before stays until the next `full` run:
 
 | Variable | Default | Limit |
 |---|---|---|

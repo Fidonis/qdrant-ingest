@@ -26,7 +26,8 @@ if full_scope == "collection":
     if model, dimension or hybrid differ from the collection:
         build in a staging collection, then switch (see below)
     else:
-        forget the collection's state rows; points are overwritten in place
+        write the current rights to the points, forget the collection's
+        state rows; points are overwritten in place
 else:                         # full_scope == "job" (default)
     forget this job's state rows, so every document re-extracts
 

@@ -239,6 +239,12 @@ class Rebuilds:
                 continue
             collection = str(details["target"])
             with self._lock(collection):
+                # Read again: a run may have removed that rebuild and begun its
+                # own since the records were listed.
+                current = writer.read_meta(staging_collection(collection))
+                if current is None:
+                    continue
+                details = _details(current)
                 owner = self._state.get_run(str(details.get("run")))
                 if owner is not None and owner.status == "running":
                     continue

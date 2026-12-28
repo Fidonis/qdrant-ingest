@@ -320,8 +320,8 @@ class JobRunner:
 
         live = writer
         rebuilds = False
+        whole = mode == "full" and scope == "collection"
         if not dry_run:
-            whole = mode == "full" and scope == "collection"
             rebuilds = whole and self.rebuilds.needed(
                 writer, collection, vector_dim, model, hybrid=job.target.hybrid
             )
@@ -334,10 +334,9 @@ class JobRunner:
                 writer = staged
             else:
                 # Forget the state so every document re-extracts and re-embeds. Points
-                # are overwritten in place, and the sweep removes the rest.
-                if whole:
-                    self._state.delete_documents_for_collection(collection)
-                elif mode == "full":
+                # are overwritten in place, and the sweep removes the rest. A whole
+                # collection is forgotten further down, once its rights are current.
+                if mode == "full" and not whole:
                     self._state.delete_documents_for_job(job.id)
                 writer.ensure_collection(collection, vector_dim, model, hybrid=job.target.hybrid)
                 if whole:
@@ -360,7 +359,14 @@ class JobRunner:
             # it never falls back to rights the job did not derive.
             self._derive_rights(job, run, files, dry_run=dry_run)
         if rebuilds:
-            self._reconcile_searched(live, job, run, files)
+            self._reconcile_searched(
+                live, job, run, files, self._state.parked_documents(job.id)
+            )
+        elif whole and not dry_run:
+            self._reconcile_searched(
+                live, job, run, files, self._state.list_documents(job.id)
+            )
+            self._state.delete_documents_for_collection(collection)
         progress.phase("embedding")
 
         if not dry_run:
@@ -481,16 +487,23 @@ class JobRunner:
             self._state.save_job_rights(job.id, run.run_id, rights.as_dict())
 
     def _reconcile_searched(
-        self, live: QdrantWriter, job: JobConfig, run: RunRow, files: Sequence[ScannedFile]
+        self,
+        live: QdrantWriter,
+        job: JobConfig,
+        run: RunRow,
+        files: Sequence[ScannedFile],
+        rows: Sequence[DocumentRow],
     ) -> None:
         """Bring the rights of the points searched during a rebuild up to date.
 
         They stay searchable for as long as the rebuild takes, so a right withdrawn
-        before it must not hold until the switch.
+        before it must not hold until the switch, or until the run has reached the
+        document. ``rows`` describe these points: the parked ones, or those of the
+        state before a rebuild in place forgets them.
         """
         paths = {job.source_uri(file.rel_path): file.rel_path for file in files}
         stale: dict[str, tuple[str | None, list[str]]] = {}
-        for row in self._state.parked_documents(job.id):
+        for row in rows:
             # An embedded document has the rights of the file it is in; the name of
             # that file may contain the separator itself.
             owner = row.source

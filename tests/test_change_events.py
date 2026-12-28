@@ -4,6 +4,7 @@ import base64
 import hashlib
 import hmac
 import json
+import zipfile
 from typing import Any
 
 import httpx
@@ -337,3 +338,22 @@ def test_a_rebuild_announces_its_changes_only_once_they_are_searchable(
             ("document.updated", _doc("b.md")),
         ]
     )
+
+
+def test_a_rebuild_announces_no_document_for_an_expanded_archive(engine: EngineHarness) -> None:
+    _enable(engine)
+    with zipfile.ZipFile(engine.docs_dir / "export.zip", "w") as archive:
+        archive.writestr("a.md", "# A\n\nOne.")
+    engine.runner.run_job(engine.local_job(expand_archives=True), "manual_rest")
+    _clear(engine)
+
+    engine.embeddings.dimension = 4
+    rebuild = engine.local_job(
+        expand_archives=True,
+        mode="full",
+        full_scope="collection",
+        embedding={"model": "model-b"},
+    )
+    assert engine.runner.run_job(rebuild, "manual_rest").status == "success"
+
+    assert _types(engine) == []  # the same files with the same content

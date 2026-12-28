@@ -191,7 +191,8 @@ class ChangeRecorder:
         indexed = {
             row.source: row.content_sha
             for row in self._state.list_documents(job.id)
-            if row.status == "indexed"
+            # The row of an expanded archive has no chunks and is no document.
+            if row.status == "indexed" and row.chunk_count > 0
         }
         for source, content_sha in indexed.items():
             self.indexed(job, run_id, source, content_sha)

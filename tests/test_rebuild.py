@@ -359,3 +359,51 @@ def test_the_engine_settles_rebuilds_when_it_starts(
     )
     api.engine._settle_rebuilds()
     assert called.is_set()
+
+
+def test_recovery_leaves_a_rebuild_begun_after_it_listed_the_records(
+    engine: EngineHarness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seed(engine)
+    with monkeypatch.context() as patch:
+        patch.setattr(engine.runner.rebuilds, "abandon", lambda _run_id: None)
+
+        def kill() -> None:
+            raise Killed
+
+        while_embedding(engine, kill)
+        with pytest.raises(Killed):
+            engine.runner.run_job(new_model(engine), "manual_rest")
+    engine.state.reconcile_interrupted_runs()
+    listed = engine.writer.meta_records()
+
+    def recover() -> None:
+        # The listing is from before this run removed the leftover and began anew.
+        with monkeypatch.context() as patch:
+            patch.setattr(engine.writer, "meta_records", lambda: listed)
+            engine.runner.rebuilds.settle_all(engine.writer, lambda _id: None)
+
+    while_embedding(engine, recover, after=1)
+    run = engine.runner.run_job(new_model(engine), "manual_rest")
+
+    assert run.status == "success", run.error
+    assert engine.qdrant.collections["col-a"]["dim"] == NEW
+    assert len(engine.sources_in_qdrant()) == 3
+
+
+def test_rights_withdrawn_before_a_rebuild_in_place_hold_at_once(
+    engine: EngineHarness,
+) -> None:
+    """The same model: the points stay searchable while they are overwritten."""
+    seed(engine, target={"collection": "col-a", "acl_groups": ["/all"]})
+    narrow = engine.local_job(
+        mode="full",
+        full_scope="collection",
+        target={"collection": "col-a", "acl_groups": ["/hr"]},
+    )
+    engine.embeddings.fail_after_texts = len(engine.embeddings.texts_embedded) + 1
+
+    run = engine.runner.run_job(narrow, "manual_rest")
+
+    assert run.status == "failed"
+    assert {tuple(p["acl_groups"]) for p in engine.payloads()} == {("/hr",)}

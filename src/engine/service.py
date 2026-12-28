@@ -833,6 +833,7 @@ class JobEngine:
             return None
 
         waiting = set(self._registry.names())
+        warned: set[str] = set()
         while waiting and not self._shutdown.is_set():
             for name in sorted(waiting):
                 try:
@@ -841,7 +842,11 @@ class JobEngine:
                 except UnknownConnectionError:
                     waiting.discard(name)
                 except Exception:
-                    log.warning("connection '%s': rebuilds not checked yet", name, exc_info=True)
+                    level = logging.DEBUG if name in warned else logging.WARNING
+                    warned.add(name)
+                    log.log(
+                        level, "connection '%s': rebuilds not checked yet", name, exc_info=True
+                    )
             if waiting:
                 self._shutdown.wait(_REBUILD_RETRY_INTERVAL)
 
