@@ -23,7 +23,9 @@ setting is removed or changes its meaning; the new ones are optional.
 Coming from 0.3, the schema moves from version 1 to 7 in one step, and the
 operator web interface is gone: 1.0.0 removed it together with the `QI_UI_*`
 settings, which are ignored now, and the OIDC client `qdrant-ingest-ui`, which
-can be deleted. Jobs and connections are managed in the catalog files.
+can be deleted. Jobs and connections are managed in the catalog files. A job
+whose `extra_payload` sets `acl_users` or `acl_groups` no longer loads; both are
+fields of the target now.
 
 ### Added
 - `expand_archives` indexes the files inside a ZIP archive as documents of
@@ -54,6 +56,8 @@ can be deleted. Jobs and connections are managed in the catalog files.
 - Two jobs that start at the same time on a new Qdrant no longer fail with
   `409 Conflict` when both create `_collection_meta` or the same collection
   (#111).
+- A YAML syntax error in `jobs.yaml`, `connections.yaml` or `secrets.yaml` is
+  reported by its line and column.
 - The documentation of the state database lists every schema version.
 
 ## [1.4.0] - 2026-12-23

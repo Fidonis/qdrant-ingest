@@ -18,6 +18,7 @@ from pydantic import ValidationError
 from config import Settings
 from connections.crypto import ConnectionSecretError, decrypt
 from connections.schema import ConnectionConfig
+from yaml_errors import syntax_error
 
 
 @dataclass(frozen=True)
@@ -104,7 +105,7 @@ def load_connections(
         document = yaml.safe_load(raw_bytes)
     except yaml.YAMLError as exc:
         result.errors.append(
-            ConnectionIssue(None, "connections_file", f"invalid YAML: {exc}")
+            ConnectionIssue(None, "connections_file", syntax_error(exc))
         )
         return result
 
