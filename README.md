@@ -233,7 +233,8 @@ files. An installation that still keeps the file at the older
 `/config/jobs.yaml` goes on working; move it to the new path when convenient.
 
 Editing the file is safe at runtime: the catalog is re-read on a poll, on
-`POST /v1/config/reload`, and at startup. A catalog that fails validation
+`POST /v1/config/reload`, and at startup, each time against the current
+`connections.yaml`. A catalog that fails validation
 never replaces a working one — the previous registry keeps serving and the
 errors appear under `GET /v1/config` and in `/health`. `POST /v1/config/validate`
 answers "would this text load?" without writing or applying anything. A job
