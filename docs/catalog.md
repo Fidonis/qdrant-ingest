@@ -95,9 +95,9 @@ later repeat starts another run that leaves the index as the first one did: an
 the job's points again with the same content. It never picks a mode more
 destructive than the job allows (see [modes.md](modes.md)).
 
-`reload_ingest_config` re-reads the job catalog the operator maintains and
-writes nothing; a repeated call reads the same file again. It is therefore
-declared as a read, like a cache refresh.
+`reload_ingest_config` re-reads the connections and the job catalog the operator
+maintains and writes nothing; a repeated call reads the same files again. It is
+therefore declared as a read, like a cache refresh.
 
 `list_ingest_runs` clamps `limit` to 1 to 100 rather than refusing a value
 outside that range.

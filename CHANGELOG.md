@@ -58,6 +58,8 @@ fields of the target now.
   (#111).
 - A YAML syntax error in `jobs.yaml`, `connections.yaml` or `secrets.yaml` is
   reported by its line and column.
+- `POST /v1/config/reload` and the MCP tool `reload_ingest_config` read
+  `connections.yaml` again too, not only `jobs.yaml`.
 - The documentation of the state database lists every schema version.
 
 ## [1.4.0] - 2026-12-23
