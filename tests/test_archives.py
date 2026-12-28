@@ -9,7 +9,13 @@ from pathlib import Path
 import pytest
 
 from engine.modes import archive_params, job_params_sha
-from extract.archive import ArchiveError, ArchiveLimits, ArchiveMember, read_members
+from extract.archive import (
+    ArchiveError,
+    ArchiveLimits,
+    ArchiveMember,
+    _check_directory,
+    read_members,
+)
 
 from conftest import AUTH, ApiHarness, EngineHarness
 
@@ -140,6 +146,30 @@ def test_a_member_list_is_refused_before_it_is_loaded(
     monkeypatch.setattr(zipfile, "ZipFile", lambda *_: pytest.fail("the list was loaded"))
     with pytest.raises(ArchiveError, match="member list"):
         members_of(path, tmp_path)
+
+
+def test_the_pre_check_reads_the_end_record_zipfile_reads(tmp_path: Path) -> None:
+    """zip64 with extensible data: a decoy record right in front of the locator."""
+    path = write_zip(tmp_path / "a.zip", {f"f{number}.md": "x" for number in range(30)})
+    end = struct.Struct("<4s4H2LH")
+    wide = struct.Struct("<4sQ2H2L4Q")
+    raw = path.read_bytes()
+    _, _, _, _, total, size, offset, _ = end.unpack(raw[-end.size :])
+    body = raw[: -end.size]
+    decoy = wide.pack(b"PK\x06\x06", 44, 45, 45, 0, 0, 1, 1, 46, offset)
+    real = wide.pack(b"PK\x06\x06", 44 + len(decoy), 45, 45, 0, 0, total, total, size, offset)
+    locator = struct.pack("<4sLQL", b"PK\x06\x07", 0, len(body), 1)
+    tail = end.pack(b"PK\x05\x06", 0, 0, 0xFFFF, 0xFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0)
+    path.write_bytes(body + real + decoy + locator + tail)
+    try:
+        with zipfile.ZipFile(path) as archive:
+            loaded = len(archive.infolist())
+    except zipfile.BadZipFile:
+        loaded = 0
+    # Older Python releases go by the decoy themselves.
+    if loaded > LIMITS.max_entries:
+        with pytest.raises(ArchiveError, match="lists"):
+            _check_directory(path, LIMITS)
 
 
 def test_a_file_that_is_no_archive_is_refused(tmp_path: Path) -> None:
@@ -298,6 +328,9 @@ def test_changed_limits_read_a_refused_archive_again(engine: EngineHarness) -> N
     base = job_params_sha(job, engine.settings)
     wider = engine.settings.model_copy(update={"archive_max_entries": 9})
     assert archive_params(base, job, engine.settings) != archive_params(base, job, wider)
+    # The limit for one file leaves files out as well.
+    larger = engine.settings.model_copy(update={"max_file_bytes": 1})
+    assert archive_params(base, job, engine.settings) != archive_params(base, job, larger)
 
 
 # ── duplicates ───────────────────────────────────────────────────────────────
@@ -326,3 +359,88 @@ def test_an_expanded_archive_is_no_document_for_change_events(engine: EngineHarn
     engine.runner.run_job(engine.local_job(expand_archives=True), "manual_rest")
     engine.state.seed_change_ledger("job-a")
     assert set(engine.state.ledger_sources("job-a")) == {f"{SOURCE}!a.md"}
+
+
+# ── edges of a run ───────────────────────────────────────────────────────────
+
+
+def test_rights_withdrawn_after_a_first_read_that_broke_off_reach_every_file(
+    engine: EngineHarness,
+) -> None:
+    """The archive has no row of its own yet, its files do."""
+    write_zip(engine.docs_dir / "export.zip", {"a.md": "# A\n\nalpha", "b.md": "# B\n\nbeta"})
+    wide = engine.local_job(
+        expand_archives=True, target={"collection": "col-a", "acl_groups": ["/all"]}
+    )
+    engine.embeddings.fail_after_texts = 1
+    first = engine.runner.run_job(wide, "manual_rest")
+    assert first.status == "failed"
+    assert engine.sources_in_qdrant() == {f"{SOURCE}!a.md"}
+
+    engine.embeddings.fail_after_texts = None
+    narrow = engine.local_job(
+        expand_archives=True, target={"collection": "col-a", "acl_groups": ["/hr"]}
+    )
+    engine.runner.run_job(narrow, "manual_rest")
+    assert {tuple(p["acl_groups"]) for p in engine.payloads()} == {("/hr",)}
+
+
+def test_append_indexes_an_approved_file_and_updates_none(engine: EngineHarness) -> None:
+    path = engine.docs_dir / "export.zip"
+    garbled = "Ã¤Ã¶Ã¼ text " * 60
+    write_zip(path, {"good.md": "# Good\n\nfirst", "bad.txt": garbled})
+    job = engine.local_job(expand_archives=True, review="flagged", mode="append")
+    engine.runner.run_job(job, "manual_rest")
+    bad = f"{SOURCE}!bad.txt"
+    engine.state.approve_documents("job-a", [bad], "admin")
+
+    write_zip(path, {"good.md": "# Good\n\nchanged since"})
+    engine.runner.run_job(job, "manual_rest")
+    assert bad not in engine.sources_in_qdrant()  # gone from the archive before it was read
+
+    write_zip(path, {"good.md": "# Good\n\nchanged since", "bad.txt": garbled})
+    run = engine.runner.run_job(job, "manual_rest")
+    assert bad in engine.sources_in_qdrant()
+    good = [p["text"] for p in engine.payloads() if p["source"] == f"{SOURCE}!good.md"]
+    assert any("first" in text for text in good)  # append never updates
+    assert run.docs_deleted == 0
+
+    upsert = engine.local_job(expand_archives=True, review="flagged")
+    engine.runner.run_job(upsert, "manual_rest")
+    good = [p["text"] for p in engine.payloads() if p["source"] == f"{SOURCE}!good.md"]
+    assert any("changed since" in text for text in good)  # and a later upsert still does
+
+
+def test_a_blocked_file_written_back_by_a_concurrent_run_is_removed(
+    engine: EngineHarness,
+) -> None:
+    write_zip(engine.docs_dir / "export.zip", {"a.md": "# A", "b.md": "# B"})
+    job = engine.local_job(expand_archives=True)
+    engine.runner.run_job(job, "manual_rest")
+    blocked = f"{SOURCE}!b.md"
+    row = engine.state.get_document("job-a", blocked)
+    assert row is not None
+    # Blocked while a run was embedding it: the row and the points come back.
+    engine.state.block_document("job-a", blocked, None, None)
+    engine.state.upsert_document(row)
+
+    engine.runner.run_job(job, "manual_rest")
+    assert engine.sources_in_qdrant() == {f"{SOURCE}!a.md"}
+    assert engine.state.get_document("job-a", blocked) is None
+
+
+@pytest.mark.parametrize("compression", [zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA])
+def test_a_damaged_compressed_member_does_not_stop_the_others(
+    compression: int, tmp_path: Path
+) -> None:
+    path = tmp_path / "a.zip"
+    with zipfile.ZipFile(path, "w", compression) as archive:
+        archive.writestr("bad.md", "damaged " * 200)
+        archive.writestr("good.md", "good")
+    raw = bytearray(path.read_bytes())
+    start = 30 + len("bad.md")
+    for at in range(start + 4, start + 24):
+        raw[at] ^= 0xFF
+    path.write_bytes(raw)
+    members = members_of(path, tmp_path)
+    assert [(m.name, m.reason is None) for m in members] == [("bad.md", False), ("good.md", True)]
