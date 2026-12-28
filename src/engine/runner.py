@@ -49,7 +49,7 @@ from engine.modes import (
 )
 from engine.options import option_payloads
 from engine.progress import DEFAULT_INTERVAL, ProgressFlusher
-from engine.rebuild import Rebuilds
+from engine.rebuild import Rebuilds, is_covered
 from extract import (
     DoclingClient,
     DoclingError,
@@ -458,12 +458,10 @@ class JobRunner:
             if run.status != "running":
                 return
         if rebuilds:
-            if not force and live.count_points(collection) and not writer.count_points(collection):
+            refusal = None if force else self._rebuild_refusal(live, writer, job)
+            if refusal:
                 run.status = "aborted_guard"
-                run.error = (
-                    f"the rebuild of '{collection}' holds no points, so the collection "
-                    "stays as it is; re-run with force to replace it all the same"
-                )
+                run.error = f"{refusal}; re-run with force to replace it all the same"
                 self._state.add_event(run.run_id, "error", run.error)
                 return
             self.rebuilds.switch(live, job, run)
@@ -474,6 +472,35 @@ class JobRunner:
 
         if not dry_run:
             live.upsert_meta(collection, model, vector_dim)
+
+    def _rebuild_refusal(
+        self, live: QdrantWriter, staged: QdrantWriter, job: JobConfig
+    ) -> str | None:
+        """Why a finished rebuild must not replace the searched collection, if so."""
+        collection = job.target.collection
+        points = live.count_points(collection)
+        if not points:
+            return None
+        # During a rebuild the rows of the job are those of this run.
+        failed = self._state.sources_with_status(job.id, "failed_extract")
+        failed |= self._state.sources_with_status(job.id, "failed_embed")
+        if failed:
+            # Asked of the searched collection itself: after a failed update the row of
+            # a document no longer tells that its last good version is still searched.
+            searched = live.facet_sources(collection, job.id, limit=points)
+            indexed = self._state.sources_with_status(job.id, "indexed")
+            lost = sorted(each for each in searched - indexed if is_covered(each, failed))
+            if lost:
+                named = ", ".join(lost[:3]) + (", …" if len(lost) > 3 else "")
+                return (
+                    f"{len(lost)} of the documents searched in '{collection}' failed in the "
+                    f"rebuild ({named}), so the collection stays as it is"
+                )
+        if not staged.count_points(collection):
+            return (
+                f"the rebuild of '{collection}' holds no points, so the collection stays as it is"
+            )
+        return None
 
     def _derive_rights(
         self, job: JobConfig, run: RunRow, files: Sequence[ScannedFile], *, dry_run: bool

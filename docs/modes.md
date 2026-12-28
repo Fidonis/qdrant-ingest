@@ -81,8 +81,16 @@ switch: recreate the collection, rewrite _collection_meta,
 - **Decisions made meanwhile hold.** A blocked document leaves the searched
   points at once and is left out of the switch. Rights that changed before the
   run are written to the searched points before the first document is embedded.
-- A rebuild that ends without a single point does not replace a collection that
-  has some (`aborted_guard`), unless the run is forced.
+- **A rebuild that would lose documents does not replace the collection**
+  (`aborted_guard`). This is the case when a document that is searched fails to
+  extract or embed, the files of an archive included, or when the rebuild ends
+  without a single point. A document that was never searchable does not count,
+  and neither does a file left out of an archive because it is damaged,
+  encrypted or too large; the run records a warning for it. The run names the
+  first of the lost documents. Remove the cause and run again, or force the run
+  to switch without them. A refused rebuild discards its points, so the next run
+  embeds everything again. `force` skips the check, so a collection that several
+  jobs serve, which needs `force` anyway, does not have it.
 - Qdrant holds the collection twice for the duration: plan for the space.
 
 The collection keeps its name instead of becoming a Qdrant alias: grants and the

@@ -2,6 +2,7 @@
 the new one is complete (engine.rebuild)."""
 
 import threading
+import zipfile
 from collections.abc import Callable
 from typing import Any
 
@@ -153,6 +154,115 @@ def test_a_rebuild_without_any_point_does_not_replace_the_collection(
     forced = engine.runner.run_job(job, "manual_rest", force=True)
     assert forced.status == "success"
     assert engine.sources_in_qdrant() == set()
+
+
+PDF = "local://docs/report.pdf"
+ZIP = "local://docs/export.zip"
+
+
+def seed_pdf(engine: EngineHarness) -> None:
+    """One document that needs no extraction service and one that does."""
+    text = "The quarterly report has enough words on its page to count as text. " * 8
+    engine.tika.set_response(
+        "report.pdf", [{"X-TIKA:content": text, "Content-Type": "application/pdf"}]
+    )
+    engine.write_doc("a.md", "# A\n\nPlain text.")
+    engine.write_doc("report.pdf", "%PDF-1.4 report")
+    run = engine.runner.run_job(engine.local_job(mode="full"), "manual_rest")
+    assert run.status == "success"
+    assert PDF in engine.sources_in_qdrant()
+
+
+def take_tika_down(engine: EngineHarness) -> None:
+    engine.tika.connect_errors = 1000
+
+
+def assert_refused(engine: EngineHarness, run: RunRow, lost: str) -> None:
+    assert run.status == "aborted_guard"
+    assert run.error is not None and lost in run.error
+    assert engine.qdrant.collections["col-a"]["dim"] == OLD
+    assert engine.state.parked_documents("job-a") == []
+    assert leftovers(engine) == []
+
+
+def test_a_rebuild_that_loses_a_searched_document_does_not_replace_the_collection(
+    engine: EngineHarness,
+) -> None:
+    seed_pdf(engine)
+    points = engine.payloads()
+    rows = engine.state.list_documents("job-a")
+    job = new_model(engine)
+    take_tika_down(engine)
+    run = engine.runner.run_job(job, "manual_rest")
+
+    assert_refused(engine, run, PDF)
+    assert run.docs_failed == 1
+    assert engine.payloads() == points
+    assert engine.state.list_documents("job-a") == rows
+
+    engine.tika.connect_errors = 0
+    again = engine.runner.run_job(job, "manual_rest")
+    assert again.status == "success"
+    assert engine.qdrant.collections["col-a"]["dim"] == NEW
+    assert PDF in engine.sources_in_qdrant()
+
+
+def test_force_replaces_the_collection_without_the_failed_documents(
+    engine: EngineHarness,
+) -> None:
+    seed_pdf(engine)
+    job = new_model(engine)
+    take_tika_down(engine)
+    run = engine.runner.run_job(job, "manual_rest", force=True)
+
+    assert run.status == "success"
+    assert engine.qdrant.collections["col-a"]["dim"] == NEW
+    assert engine.sources_in_qdrant() == {"local://docs/a.md"}
+
+
+def test_a_document_that_was_never_searchable_does_not_hold_the_switch(
+    engine: EngineHarness,
+) -> None:
+    engine.write_doc("a.md", "# A\n\nPlain text.")
+    engine.write_doc("broken.pdf", "%PDF-1.4 broken")
+    take_tika_down(engine)
+    first = engine.runner.run_job(engine.local_job(mode="full"), "manual_rest")
+    assert first.status == "success" and first.docs_failed == 1
+
+    run = engine.runner.run_job(new_model(engine), "manual_rest")
+    assert run.status == "success" and run.docs_failed == 1
+    assert engine.qdrant.collections["col-a"]["dim"] == NEW
+
+
+def test_the_last_good_version_of_a_failed_document_holds_the_switch(
+    engine: EngineHarness,
+) -> None:
+    seed_pdf(engine)
+    engine.write_doc("report.pdf", "%PDF-1.4 a second and longer version")
+    take_tika_down(engine)
+    update = engine.runner.run_job(engine.local_job(), "cron")
+    assert update.docs_failed == 1 and PDF in engine.sources_in_qdrant()
+
+    run = engine.runner.run_job(new_model(engine), "manual_rest")
+    assert_refused(engine, run, PDF)
+
+
+def test_an_archive_that_cannot_be_read_any_more_holds_the_switch(
+    engine: EngineHarness,
+) -> None:
+    path = engine.docs_dir / "export.zip"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("one.md", "# One\n\nText.")
+    seeded = engine.runner.run_job(
+        engine.local_job(mode="full", expand_archives=True), "manual_rest"
+    )
+    assert seeded.status == "success"
+    assert engine.sources_in_qdrant() == {f"{ZIP}!one.md"}
+    engine.write_doc("a.md", "# A\n\nSo the rebuild is not empty.")
+    path.write_bytes(b"no archive any more")
+
+    run = engine.runner.run_job(new_model(engine, expand_archives=True), "manual_rest")
+    assert_refused(engine, run, f"{ZIP}!one.md")
 
 
 def test_hybrid_is_switched_on_next_to_the_searched_collection(engine: EngineHarness) -> None:
