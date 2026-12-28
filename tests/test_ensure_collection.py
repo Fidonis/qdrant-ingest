@@ -4,8 +4,9 @@ import pytest
 from qdrant_client import QdrantClient
 
 from store import DimensionMismatchError, ModelMismatchError, QdrantWriter
-from store.indexes import PAYLOAD_INDEX_FIELDS
+from store.indexes import PAYLOAD_INDEX_FIELDS, TEXT_FIELD
 
+from conftest import EngineHarness
 from fakes.qdrant import FakeQdrant
 
 
@@ -20,7 +21,7 @@ def test_creates_collection_meta_and_indexes() -> None:
     writer.ensure_collection("col-a", 768, "model-x")
     assert "col-a" in fake.collections
     assert "_collection_meta" in fake.collections
-    assert fake.collections["col-a"]["indexes"] == set(PAYLOAD_INDEX_FIELDS)
+    assert fake.collections["col-a"]["indexes"] == {*PAYLOAD_INDEX_FIELDS, TEXT_FIELD}
     assert fake.collections["col-a"]["dim"] == 768
 
 
@@ -77,7 +78,7 @@ def test_recreate_collection_resets_points_and_indexes() -> None:
     writer.recreate_collection("col-a", 384)
     assert fake.point_count("col-a") == 0
     assert fake.collections["col-a"]["dim"] == 384
-    assert fake.collections["col-a"]["indexes"] == set(PAYLOAD_INDEX_FIELDS)
+    assert fake.collections["col-a"]["indexes"] == {*PAYLOAD_INDEX_FIELDS, TEXT_FIELD}
 
 
 def test_ping_reports_transport_failures() -> None:
@@ -93,3 +94,22 @@ def test_writer_accepts_real_client_type() -> None:
     client = QdrantClient(location=":memory:")
     writer = QdrantWriter(client=client, meta_collection="_collection_meta")
     assert writer.ping()
+
+
+def test_an_existing_collection_gets_the_text_index_only_when_asked(
+    engine: EngineHarness,
+) -> None:
+    """Building the index over a filled collection takes time, so it is a decision."""
+    engine.write_doc("a.md", "# A")
+    engine.runner.run_job(engine.local_job(), "manual_rest")
+    indexes = engine.qdrant.collections["col-a"]["indexes"]
+    indexes.discard(TEXT_FIELD)
+
+    engine.runner.run_job(engine.local_job(), "manual_rest")
+    assert TEXT_FIELD not in indexes
+    engine.runner.run_job(
+        engine.local_job(target={"collection": "col-a", "text_index": True}), "manual_rest"
+    )
+    assert TEXT_FIELD in indexes
+    # A second call leaves the index as it is.
+    assert engine.writer.ensure_text_index("col-a") is False

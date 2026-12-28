@@ -149,6 +149,8 @@ class ProcessedFile:
     # Offset in `text` at which each page starts, for paged formats (PDF); the
     # runner turns it into page_start / page_end per chunk.
     page_starts: list[int] | None = None
+    # What the extractor could not read of a document it did return text for.
+    problems: list[str] = field(default_factory=list)
 
 
 # Formats whose extraction reports page boundaries. Only PDF: the text Tika
@@ -234,6 +236,7 @@ def process_file(
     page_starts: list[int] | None = None
     embedded: list[EmbeddedDocument] = []
     metadata: dict[str, Any] = {}
+    problems: list[str] = []
 
     if format_class == "unknown":
         if not settings.tika_sniff_unknown:
@@ -254,6 +257,7 @@ def process_file(
         pages = result.pages
         embedded = result.embedded
         metadata = result.metadata
+        problems = result.exceptions
         extractor = "tika"
     elif format_class in _NATIVE_CLASSES:
         text = (
@@ -282,6 +286,7 @@ def process_file(
         page_starts = result.page_starts
         embedded = result.embedded
         metadata = result.metadata
+        problems = result.exceptions
 
     resolved_title = title or extract_markdown_title(text) or Path(rel_path).stem
 
@@ -293,6 +298,7 @@ def process_file(
             format_class=format_class,
             extraction=extractor,
             notes=notes,
+            problems=problems,
             embedded=embedded,
         )
 
@@ -313,6 +319,7 @@ def process_file(
             format_class=format_class,
             extraction=extractor,
             notes=notes,
+            problems=problems,
         )
 
     chunks = cap_chunks(
@@ -328,6 +335,7 @@ def process_file(
             format_class=format_class,
             extraction=extractor,
             notes=notes,
+            problems=problems,
             embedded=embedded,
         )
 
@@ -340,6 +348,7 @@ def process_file(
         format_class=format_class,
         extraction=extractor,
         notes=notes,
+        problems=problems,
         embedded=embedded,
         document_meta=document_properties(metadata),
         page_starts=page_starts,

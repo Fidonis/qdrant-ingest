@@ -19,6 +19,9 @@ from typing import Any
 from state.migrations import apply_migrations
 from state.models import DocumentRow, RunEvent, RunRow
 
+# Copies listed per duplicated text.
+_MAX_COPIES = 50
+
 
 def now_iso() -> str:
     """Current UTC time in the ISO8601 format used across the store."""
@@ -639,6 +642,45 @@ class StateStore:
             for row in rows
         ]
 
+    def list_duplicates(
+        self, job_id: str, collection: str, limit: int, offset: int
+    ) -> tuple[int, list[dict[str, Any]]]:
+        """(total, one page) of the texts a job's documents share with others.
+
+        Compared is the extracted text, so a copy under another name or in another
+        format counts. Documents of other jobs in the same collection are listed as
+        well: that is where a copy usually comes from.
+        """
+        groups = (
+            "SELECT text_sha FROM documents WHERE collection = ? AND status = 'indexed' "
+            "AND text_sha IS NOT NULL GROUP BY text_sha "
+            "HAVING COUNT(*) > 1 AND SUM(job_id = ?) > 0"
+        )
+        conn = self._conn()
+        total = conn.execute(
+            f"SELECT COUNT(*) FROM ({groups})", (collection, job_id)
+        ).fetchone()[0]
+        page = conn.execute(
+            f"{groups} ORDER BY COUNT(*) DESC, text_sha LIMIT ? OFFSET ?",
+            (collection, job_id, limit, offset),
+        ).fetchall()
+        items: list[dict[str, Any]] = []
+        for group in page:
+            rows = conn.execute(
+                "SELECT job_id, source, rel_path, chunk_count FROM documents "
+                "WHERE collection = ? AND status = 'indexed' AND text_sha = ? "
+                "ORDER BY job_id, rel_path COLLATE NOCASE LIMIT ?",
+                (collection, group["text_sha"], _MAX_COPIES + 1),
+            ).fetchall()
+            items.append(
+                {
+                    "text_sha256": group["text_sha"],
+                    "documents": [dict(row) for row in rows[:_MAX_COPIES]],
+                    "truncated": len(rows) > _MAX_COPIES,
+                }
+            )
+        return int(total), items
+
     def approve_documents(self, job_id: str, sources: list[str], by: str | None) -> int:
         with self._write() as conn:
             for source in sources:
@@ -735,7 +777,8 @@ class StateStore:
             cursor = conn.execute(
                 "INSERT OR IGNORE INTO change_ledger (job_id, source, collection, content_sha) "
                 "SELECT job_id, source, collection, content_sha FROM documents "
-                "WHERE job_id = ? AND status = 'indexed'",
+                # The row of an expanded archive has no chunks and is no document.
+                "WHERE job_id = ? AND status = 'indexed' AND chunk_count > 0",
                 (job_id,),
             )
             return cursor.rowcount

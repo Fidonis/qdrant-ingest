@@ -50,6 +50,14 @@ class Curation:
         total, items = self._state.list_quality(job_id, limit, offset)
         return {"total": total, "items": items}
 
+    def duplicates(self, job_id: str, *, limit: int, offset: int) -> dict[str, Any]:
+        """Documents of the job whose text is in the collection more than once."""
+        job = self._job_of(job_id)
+        total, items = self._state.list_duplicates(
+            job.id, job.target.collection, limit, offset
+        )
+        return {"total": total, "items": items}
+
     # ── review ───────────────────────────────────────────────────────────────
 
     def review(

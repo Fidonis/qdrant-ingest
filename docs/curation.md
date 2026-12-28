@@ -15,6 +15,7 @@ Every extraction is checked. A document gets one flag with a reason:
 | `empty` | the extraction has no text at all (any format but PDF) | no (`skipped_no_text`, as before) |
 | `scanned` | a PDF without text or with fewer than `QI_MIN_CHARS_PER_PAGE` characters per page: pixels, not glyphs; only text recognition (the `-full` Tika image) changes that | no (`skipped_no_text`, as before) |
 | `garbled` | at least 200 visible characters and one of: more than 1 % replacement characters (`�`, a file in another encoding than UTF-8), text decoded twice (`Ã¤` for `ä`), five or more glyphs without a character mapping (`(cid:12)`, a PDF font without a Unicode table), or fewer than half of the characters letters | yes, unless the job reviews flagged documents |
+| `partial` | the extractor returned text but reported a part it could not read (a damaged embedded object, a page docling gave up on); the detail names the first report | yes, unless the job reviews flagged documents |
 
 Which checks run depends on the format. Documents, web pages, mail, images and
 presentations (read by Tika) get all four. Markdown and text files (read
@@ -33,6 +34,17 @@ Where to see them:
 - `GET /v1/jobs/{id}/quality?limit=50&offset=0`: only the flagged documents,
   by path, with `source`, `rel_path`, `status`, `flags`, `detail`,
   `flagged_at` and `run_id`, and the `total`.
+
+## Duplicates
+
+`GET /v1/jobs/{id}/duplicates?limit=50&offset=0` lists the texts of the job
+that its collection holds more than once, with the `job_id`, `source`,
+`rel_path` and `chunk_count` of every copy (at most 50 per text, `truncated`
+says whether there are more). Compared is the extracted text, so a copy under
+another name counts, and so do the documents of other jobs in the same
+collection. A duplicate crowds other documents out of the search results; the
+block list takes one out. Nothing is removed by itself: which copy is the right
+one, and who may read it, is not in the text.
 
 ## Review before indexing
 

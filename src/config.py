@@ -97,6 +97,11 @@ class Settings(BaseSettings):
     # Extraction limits and chunking
     max_file_bytes: int = 209_715_200
     sheet_rows: int = 40
+    # ZIP archives (jobs with expand_archives): files listed, bytes unpacked and
+    # unpacked size in relation to the archive. Beyond one, the archive is refused.
+    archive_max_entries: int = Field(default=5000, ge=1)
+    archive_max_bytes: int = Field(default=2_147_483_648, ge=1)
+    archive_max_ratio: int = Field(default=100, ge=1)
 
     # Scheduling
     max_concurrent_jobs: int = 2
