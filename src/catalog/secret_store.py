@@ -42,6 +42,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from connections.crypto import ENC_PREFIX, ConnectionSecretError, decrypt
+from yaml_errors import syntax_error
 
 log = logging.getLogger("catalog.secrets")
 
@@ -139,9 +140,7 @@ class SecretStore:
         try:
             loaded = yaml.safe_load(raw)
         except yaml.YAMLError as exc:
-            return _State(
-                error=f"{self._path.name} is not valid YAML: {_first_line(exc)}", broken=True
-            )
+            return _State(error=f"{self._path.name}: {syntax_error(exc)}", broken=True)
         if loaded is None:
             return _EMPTY
         try:
@@ -242,8 +241,3 @@ class LayeredEnviron(Mapping[str, str]):
 def default_environ(store: SecretStore) -> LayeredEnviron:
     """The environment a running ingester resolves ``${env:QI_SECRET_...}`` against."""
     return LayeredEnviron(os.environ, store)
-
-
-def _first_line(exc: Exception) -> str:
-    text = str(exc).strip()
-    return text.splitlines()[0] if text else "invalid YAML"

@@ -119,7 +119,7 @@ def test_the_repr_does_not_show_values(tmp_path: Path, store_path: Path) -> None
 @pytest.mark.parametrize(
     ("text", "fragment"),
     [
-        ("jobs: [unterminated", "not valid YAML"),
+        ("jobs: [unterminated", "secrets.yaml: invalid YAML at line 1"),
         ("version: 2\nsecrets: []\n", "version"),
         ("version: 1\nsecrets: []\nextra: 1\n", "extra"),
         ("version: 1\nsecrets:\n  - name: QI_SECRET_X\n    value: plaintext\n", "encrypted"),
