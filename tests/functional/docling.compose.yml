@@ -1,7 +1,7 @@
 # Manual check of the docling extraction against a real docling-serve and Tika.
 # docling-serve sits on an internal network without a route out, so a model it
 # would have to download at runtime makes the check fail. The checker joins the
-# internal network and the default one (it installs its few dependencies).
+# internal network and the default one (it installs its dependencies).
 #
 #   docker compose -f tests/functional/docling.compose.yml run --rm checker
 #   docker compose -f tests/functional/docling.compose.yml down -v
@@ -41,8 +41,20 @@ services:
   checker:
     image: python:3.12-slim
     working_dir: /repo
-    command: ["sh", "-c", "apt-get update -qq >/dev/null && apt-get install -y -qq fonts-dejavu-core >/dev/null && pip install -q --root-user-action=ignore httpx pydantic pydantic-settings pyyaml apscheduler pillow && python tests/functional/docling_check.py"]
+    # The locked dependencies of the service, plus pillow for the scanned page.
+    command:
+      - sh
+      - -c
+      - >-
+        apt-get update -qq >/dev/null
+        && apt-get install -y -qq fonts-dejavu-core >/dev/null
+        && pip install -q --root-user-action=ignore uv==0.9.24
+        && uv run -q --project src --frozen --no-dev --with pillow
+        python tests/functional/docling_check.py
     environment:
+      # Outside the read-only repository.
+      UV_PROJECT_ENVIRONMENT: /opt/venv
+      UV_PYTHON_DOWNLOADS: never
       PYTHONPATH: /repo/src
       DOCLING_URL: http://docling:5001
       DOCLING_KEY: functional-test-key
