@@ -25,6 +25,7 @@ from catalog.named_sources import NamedSource, parse_named_sources, resolve_sour
 from catalog.schema import JobConfig, LocalSource
 from catalog.secrets import explain_missing
 from config import Settings
+from yaml_errors import syntax_error
 
 # Sections of `defaults:` that are mixed under every job (job keys win).
 _DEFAULTS_SECTIONS = frozenset(
@@ -365,7 +366,7 @@ def _validate_document(
     try:
         document = yaml.safe_load(raw_bytes)
     except yaml.YAMLError as exc:
-        result.errors.append(CatalogIssue(None, "jobs_file", f"invalid YAML: {exc}"))
+        result.errors.append(CatalogIssue(None, "jobs_file", syntax_error(exc)))
         return result
 
     if document is None:

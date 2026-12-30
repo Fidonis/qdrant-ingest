@@ -233,7 +233,8 @@ files. An installation that still keeps the file at the older
 `/config/jobs.yaml` goes on working; move it to the new path when convenient.
 
 Editing the file is safe at runtime: the catalog is re-read on a poll, on
-`POST /v1/config/reload`, and at startup. A catalog that fails validation
+`POST /v1/config/reload`, and at startup, each time against the current
+`connections.yaml`. A catalog that fails validation
 never replaces a working one — the previous registry keeps serving and the
 errors appear under `GET /v1/config` and in `/health`. `POST /v1/config/validate`
 answers "would this text load?" without writing or applying anything. A job
@@ -254,7 +255,8 @@ is free; `/metrics` follows `QI_METRICS_AUTH`.
 | POST | `/v1/jobs/{id}/pause` · `/resume` | runtime-only scheduling switch |
 | GET | `/v1/jobs/{id}/preview` | what a run would ingest, without running (`limit`) |
 | GET | `/v1/jobs/{id}/documents` | the documents a job tracks and what happened to each (`status`, `q`, `run_id`, `order`, `limit`, `offset`) |
-| GET | `/v1/jobs/{id}/quality` | documents whose extraction looks empty, scanned or garbled ([curation](docs/curation.md)) |
+| GET | `/v1/jobs/{id}/quality` | documents whose extraction looks empty, scanned, garbled or incomplete ([curation](docs/curation.md)) |
+| GET | `/v1/jobs/{id}/duplicates` | texts of the job the collection holds more than once ([curation](docs/curation.md#duplicates)) |
 | POST | `/v1/jobs/{id}/review` | approve or reject documents waiting for review (`sources`, `decision`, `by`, `reason`) |
 | GET · POST · DELETE | `/v1/jobs/{id}/blocks` | the block list: documents removed from the index that no run brings back |
 | GET | `/v1/outbox` | change events waiting for delivery and the ones that failed ([change events](docs/change-events.md)) |

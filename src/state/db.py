@@ -19,6 +19,9 @@ from typing import Any
 from state.migrations import apply_migrations
 from state.models import DocumentRow, RunEvent, RunRow
 
+# Copies listed per duplicated text.
+_MAX_COPIES = 50
+
 
 def now_iso() -> str:
     """Current UTC time in the ISO8601 format used across the store."""
@@ -212,6 +215,56 @@ class StateStore:
                 "WHERE d.job_id = document_quality.job_id AND d.source = document_quality.source)"
             )
             return cursor.rowcount
+
+    # ── rows of a collection being rebuilt (engine.rebuild) ──────────────────
+
+    def park_documents(self, collection: str) -> None:
+        """Set the rows of ``collection`` aside, so a rebuild starts without any."""
+        with self._write() as conn:
+            conn.execute("DELETE FROM documents_parked WHERE collection = ?", (collection,))
+            conn.execute(
+                f"INSERT OR REPLACE INTO documents_parked ({_DOCUMENT_COLUMNS}) "
+                f"SELECT {_DOCUMENT_COLUMNS} FROM documents WHERE collection = ?",
+                (collection,),
+            )
+            conn.execute("DELETE FROM documents WHERE collection = ?", (collection,))
+
+    def unpark_documents(self, collection: str, staging: str) -> None:
+        """The rebuild was given up: its rows go, the previous ones come back."""
+        with self._write() as conn:
+            conn.execute("DELETE FROM documents WHERE collection = ?", (staging,))
+            conn.execute(
+                f"INSERT OR IGNORE INTO documents ({_DOCUMENT_COLUMNS}) "
+                f"SELECT {_DOCUMENT_COLUMNS} FROM documents_parked WHERE collection = ?",
+                (collection,),
+            )
+            conn.execute("DELETE FROM documents_parked WHERE collection = ?", (collection,))
+
+    def adopt_documents(self, collection: str, staging: str) -> None:
+        """The rebuild is in place: its rows are the rows of ``collection`` now."""
+        with self._write() as conn:
+            conn.execute(
+                "UPDATE documents SET collection = ? WHERE collection = ?", (collection, staging)
+            )
+            conn.execute("DELETE FROM documents_parked WHERE collection = ?", (collection,))
+            conn.execute(
+                "DELETE FROM document_quality WHERE NOT EXISTS (SELECT 1 FROM documents d "
+                "WHERE d.job_id = document_quality.job_id AND d.source = document_quality.source)"
+            )
+
+    def parked_documents(self, job_id: str) -> list[DocumentRow]:
+        rows = self._conn().execute(
+            f"SELECT {_DOCUMENT_COLUMNS} FROM documents_parked WHERE job_id = ? ORDER BY source",
+            (job_id,),
+        ).fetchall()
+        return [_document_from_row(row) for row in rows]
+
+    def set_parked_rights(self, job_id: str, sources: list[str], rights_sha: str | None) -> None:
+        with self._write() as conn:
+            conn.executemany(
+                "UPDATE documents_parked SET rights_sha = ? WHERE job_id = ? AND source = ?",
+                [(rights_sha, job_id, source) for source in sources],
+            )
 
     def list_documents(self, job_id: str) -> list[DocumentRow]:
         rows = self._conn().execute(
@@ -639,6 +692,45 @@ class StateStore:
             for row in rows
         ]
 
+    def list_duplicates(
+        self, job_id: str, collection: str, limit: int, offset: int
+    ) -> tuple[int, list[dict[str, Any]]]:
+        """(total, one page) of the texts a job's documents share with others.
+
+        Compared is the extracted text, so a copy under another name or in another
+        format counts. Documents of other jobs in the same collection are listed as
+        well: that is where a copy usually comes from.
+        """
+        groups = (
+            "SELECT text_sha FROM documents WHERE collection = ? AND status = 'indexed' "
+            "AND text_sha IS NOT NULL GROUP BY text_sha "
+            "HAVING COUNT(*) > 1 AND SUM(job_id = ?) > 0"
+        )
+        conn = self._conn()
+        total = conn.execute(
+            f"SELECT COUNT(*) FROM ({groups})", (collection, job_id)
+        ).fetchone()[0]
+        page = conn.execute(
+            f"{groups} ORDER BY COUNT(*) DESC, text_sha LIMIT ? OFFSET ?",
+            (collection, job_id, limit, offset),
+        ).fetchall()
+        items: list[dict[str, Any]] = []
+        for group in page:
+            rows = conn.execute(
+                "SELECT job_id, source, rel_path, chunk_count FROM documents "
+                "WHERE collection = ? AND status = 'indexed' AND text_sha = ? "
+                "ORDER BY job_id, rel_path COLLATE NOCASE LIMIT ?",
+                (collection, group["text_sha"], _MAX_COPIES + 1),
+            ).fetchall()
+            items.append(
+                {
+                    "text_sha256": group["text_sha"],
+                    "documents": [dict(row) for row in rows[:_MAX_COPIES]],
+                    "truncated": len(rows) > _MAX_COPIES,
+                }
+            )
+        return int(total), items
+
     def approve_documents(self, job_id: str, sources: list[str], by: str | None) -> int:
         with self._write() as conn:
             for source in sources:
@@ -682,7 +774,12 @@ class StateStore:
                 "(job_id, source, reason, blocked_by, blocked_at) VALUES (?, ?, ?, ?, ?)",
                 (job_id, source, reason, by, now_iso()),
             )
-            for table in ("documents", "document_quality", "document_approvals"):
+            for table in (
+                "documents",
+                "documents_parked",
+                "document_quality",
+                "document_approvals",
+            ):
                 conn.execute(
                     f"DELETE FROM {table} WHERE job_id = ? "
                     "AND (source = ? OR substr(source, 1, ?) = ?)",
@@ -735,7 +832,8 @@ class StateStore:
             cursor = conn.execute(
                 "INSERT OR IGNORE INTO change_ledger (job_id, source, collection, content_sha) "
                 "SELECT job_id, source, collection, content_sha FROM documents "
-                "WHERE job_id = ? AND status = 'indexed'",
+                # The row of an expanded archive has no chunks and is no document.
+                "WHERE job_id = ? AND status = 'indexed' AND chunk_count > 0",
                 (job_id,),
             )
             return cursor.rowcount

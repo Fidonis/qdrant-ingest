@@ -1,6 +1,9 @@
 """Config endpoints: transactional reload semantics."""
 
+from pathlib import Path
+
 from conftest import AUTH, ApiHarness
+from support import write_connections
 
 
 def test_valid_config_reports_checksum(api: ApiHarness) -> None:
@@ -50,3 +53,31 @@ def test_fixed_edit_applies_again(api: ApiHarness) -> None:
     assert reloaded["valid"] is True
     assert reloaded["applied"] is True
     assert len(api.client.get("/v1/jobs", headers=AUTH).json()) == 2
+
+
+NEW = {"name": "db-b", "url": "http://other.test:6333"}
+
+
+def test_a_reload_reads_the_connections_again(api: ApiHarness, tmp_path: Path) -> None:
+    api.write_jobs_yaml(api.default_job())
+    api.engine.startup(fire_startup_runs=False)
+    write_connections(tmp_path, {"name": "db-a", "url": "http://qdrant.test:6333"}, NEW)
+    api.write_jobs_yaml(api.default_job(target={"collection": "col-b", "connection": "db-b"}))
+
+    reloaded = api.client.post("/v1/config/reload", headers=AUTH).json()
+
+    assert reloaded["valid"] is True
+    assert reloaded["connections"]["count"] == 2
+
+
+def test_broken_connections_keep_the_previous_ones(api: ApiHarness, tmp_path: Path) -> None:
+    api.write_jobs_yaml(api.default_job())
+    api.engine.startup(fire_startup_runs=False)
+    write_connections(tmp_path, {**NEW, "url": "other.test"})
+
+    reloaded = api.client.post("/v1/config/reload", headers=AUTH).json()
+
+    assert reloaded["valid"] is True
+    assert reloaded["connections"]["valid"] is False
+    assert reloaded["connections"]["count"] == 1
+    assert "connections.yaml" in api.client.get("/health").json()["config_error"]

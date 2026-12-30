@@ -12,6 +12,56 @@ based on merged pull requests; this file mirrors the published releases.
 
 <!-- Updated automatically by release-drafter as PRs are merged to `main`. -->
 
+## [1.5.0] - 2026-12-29
+
+A feature release. **The state database moves from schema version 6 to 7,
+forward only: 1.4 and earlier refuse it afterwards.** Going back means restoring
+the state volume from before the upgrade, so save it first. A 1.4 catalog loads
+unchanged and keeps its `params_sha`, so the upgrade embeds nothing again. No
+setting is removed or changes its meaning; the new ones are optional.
+
+Coming from 0.3, the schema moves from version 1 to 7 in one step, and the
+operator web interface is gone: 1.0.0 removed it together with the `QI_UI_*`
+settings, which are ignored now, and the OIDC client `qdrant-ingest-ui`, which
+can be deleted. Jobs and connections are managed in the catalog files. A job
+whose `extra_payload` sets `acl_users` or `acl_groups` no longer loads; both are
+fields of the target now.
+
+### Added
+- `expand_archives` indexes the files inside a ZIP archive as documents of
+  their own, with the rights of the archive. Entries, unpacked size and
+  compression ratio are limited (`QI_ARCHIVE_MAX_ENTRIES`,
+  `QI_ARCHIVE_MAX_BYTES`, `QI_ARCHIVE_MAX_RATIO`) (#110).
+- The payload field `section` names the headings a chunk of markdown stands
+  under. Chunks and vectors do not change; documents indexed before gain it when
+  they change or at the next `full` run (#110).
+- A full-text index with phrase matching on the chunk text of every collection
+  the ingester creates; `target.text_index: true` adds it to an existing one
+  (#110).
+- The quality flag `partial` for documents the extractor could only read in
+  part. With `review: flagged` such new documents now wait for approval (#110).
+- `GET /v1/jobs/{id}/duplicates` lists texts a collection holds more than once
+  (#110).
+
+### Changed
+- A full run with `full_scope: collection` no longer empties the collection
+  before it embeds. With an unchanged model the points are overwritten in place;
+  for another model, dimension or `hybrid` the new points are built in a
+  collection of their own (`_rebuild_<hash>`) and replace the old ones at the
+  end. Such a rebuild leaves the collection as it was when it fails or is
+  stopped, and also when a searched document fails to extract or embed, unless
+  the run is forced (`aborted_guard`). Qdrant needs room for both (#111, #112).
+
+### Fixed
+- Two jobs that start at the same time on a new Qdrant no longer fail with
+  `409 Conflict` when both create `_collection_meta` or the same collection
+  (#111).
+- A YAML syntax error in `jobs.yaml`, `connections.yaml` or `secrets.yaml` is
+  reported by its line and column.
+- `POST /v1/config/reload` and the MCP tool `reload_ingest_config` read
+  `connections.yaml` again too, not only `jobs.yaml`.
+- The documentation of the state database lists every schema version.
+
 ## [1.4.0] - 2026-12-23
 
 A feature release, the first after 1.1.3; the versions 1.2.0 and 1.3.0 were
@@ -413,7 +463,8 @@ First release.
 - Signed multi-arch images published to GHCR on release, and MCP registry
   publication under `de.fidonis/qdrant-ingest`
 
-[Unreleased]: https://github.com/Fidonis/qdrant-ingest/compare/v1.4.0...main
+[Unreleased]: https://github.com/Fidonis/qdrant-ingest/compare/v1.5.0...main
+[1.5.0]: https://github.com/Fidonis/qdrant-ingest/compare/v1.4.0...v1.5.0
 [1.4.0]: https://github.com/Fidonis/qdrant-ingest/compare/v1.1.3...v1.4.0
 [1.1.3]: https://github.com/Fidonis/qdrant-ingest/compare/v1.1.2...v1.1.3
 [1.1.2]: https://github.com/Fidonis/qdrant-ingest/compare/v1.1.1...v1.1.2

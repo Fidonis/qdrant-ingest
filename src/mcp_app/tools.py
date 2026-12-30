@@ -194,11 +194,12 @@ def register_tools(
         return {"collections": collections, "count": len(collections)}
 
     def reload_ingest_config() -> dict[str, Any]:
-        """Re-read jobs.yaml and report validation errors without restarting.
+        """Re-read connections.yaml and jobs.yaml and report validation errors
+        without restarting.
 
-        A repeated call is harmless: it reads the same file again.
+        A repeated call is harmless: it reads the same files again.
         """
-        engine.reload_config()
+        engine.reload_connections()
         return engine.config_info()
 
     # ── standard operations: the caller's own rights ─────────────────────────

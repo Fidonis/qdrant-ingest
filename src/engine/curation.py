@@ -50,6 +50,14 @@ class Curation:
         total, items = self._state.list_quality(job_id, limit, offset)
         return {"total": total, "items": items}
 
+    def duplicates(self, job_id: str, *, limit: int, offset: int) -> dict[str, Any]:
+        """Documents of the job whose text is in the collection more than once."""
+        job = self._job_of(job_id)
+        total, items = self._state.list_duplicates(
+            job.id, job.target.collection, limit, offset
+        )
+        return {"total": total, "items": items}
+
     # ── review ───────────────────────────────────────────────────────────────
 
     def review(
@@ -90,21 +98,29 @@ class Curation:
         collection = job.target.collection
         present = collection in writer.collection_names()
         removed: list[tuple[str, str]] = []
+        # While the collection is rebuilt, what is searched is described by the
+        # parked rows and the state holds only what the run has reached.
+        parked = {row.source: row for row in self._state.parked_documents(job.id)}
         for source in checked:
             tracked = [
                 each
-                for each in sorted(self._state.list_sources(job.id))
+                for each in sorted(self._state.list_sources(job.id) | parked.keys())
                 if each == source or each.startswith(source + "!")
             ]
             indexed = []
             for each in tracked:
-                row = self._state.get_document(job.id, each)
+                row = parked.get(each) or self._state.get_document(job.id, each)
                 if row is not None and row.status == "indexed":
                     indexed.append((each, row.content_sha))
             if present:
                 for each in {source, *tracked}:
                     writer.delete_by_source(collection, job.id, each)
             self._state.block_document(job.id, source, reason, by)
+            if parked and collection in writer.collection_names():
+                # The rebuilt points may have replaced the ones deleted above before
+                # the block was recorded; from now on the switch leaves them out.
+                for each in {source, *tracked}:
+                    writer.delete_by_source(collection, job.id, each)
             removed.extend(indexed)
         if removed and self._on_removed is not None:
             self._on_removed(job, removed)

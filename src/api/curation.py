@@ -52,6 +52,18 @@ def register_curation_routes(router: APIRouter, engine: JobEngine) -> None:
         )
         return result
 
+    @router.get("/jobs/{job_id}/duplicates")
+    def job_duplicates(
+        job_id: str,
+        limit: int = Query(default=50, ge=1, le=200),
+        offset: int = Query(default=0, ge=0),
+    ) -> dict[str, Any]:
+        """Texts of the job that the collection holds more than once."""
+        result: dict[str, Any] = _call(
+            lambda: engine.curation.duplicates(job_id, limit=limit, offset=offset)
+        )
+        return result
+
     @router.post("/jobs/{job_id}/review")
     def review_documents(job_id: str, body: ReviewRequest) -> dict[str, Any]:
         result: dict[str, Any] = _call(

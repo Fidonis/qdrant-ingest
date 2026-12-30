@@ -287,7 +287,7 @@ def create_app(
 
     @v1.post("/config/reload")
     def reload_config() -> dict[str, Any]:
-        engine.reload_config()
+        engine.reload_connections()
         return engine.config_info()
 
     @v1.post("/config/validate")

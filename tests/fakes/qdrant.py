@@ -234,16 +234,24 @@ class FakeQdrant:
         limit: int = 100,
         offset: Any = None,
         with_payload: bool = True,
+        with_vectors: bool = False,
     ) -> tuple[list[SimpleNamespace], Any]:
         store = self.collections.get(collection_name, {"points": {}})["points"]
         matched = [
             SimpleNamespace(
-                id=point_id, payload=dict(record["payload"]), vector=list(record["vector"])
+                id=point_id,
+                payload=dict(record["payload"]),
+                # As the real server: the default vector alone, or all of them by name.
+                vector={"": list(record["vector"]), **record["sparse"]}
+                if record["sparse"]
+                else list(record["vector"]),
             )
             for point_id, record in sorted(store.items())
             if filter_matches(scroll_filter, record["payload"])
+            and (offset is None or point_id >= offset)
         ]
-        return matched[:limit], None
+        following = matched[limit].id if len(matched) > limit else None
+        return matched[:limit], following
 
     # ── test conveniences ────────────────────────────────────────────────────
 

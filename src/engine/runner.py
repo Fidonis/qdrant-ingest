@@ -29,6 +29,7 @@ from catalog.schema import ACCESS_FIELDS, FiltersConfig, JobConfig, LocalSource
 from chunk import chunk_paragraphs
 from chunk.cap import cap_chunks, halve
 from chunk.pages import page_ranges
+from chunk.sections import section_paths
 from config import Settings
 from embed.client import (
     EmbedderProtocol,
@@ -40,6 +41,7 @@ from engine.changes import ChangeRecorder
 from engine.guards import check_vanished_deletion
 from engine.modes import (
     access_sha,
+    archive_params,
     job_params_sha,
     sha256_file,
     sha256_text,
@@ -47,6 +49,7 @@ from engine.modes import (
 )
 from engine.options import option_payloads
 from engine.progress import DEFAULT_INTERVAL, ProgressFlusher
+from engine.rebuild import Rebuilds, is_covered
 from extract import (
     DoclingClient,
     DoclingError,
@@ -55,11 +58,20 @@ from extract import (
     TikaError,
     process_file,
 )
+from extract.archive import (
+    ARCHIVE_MEDIA_TYPE,
+    ArchiveError,
+    ArchiveLimits,
+    ArchiveMember,
+    is_archive,
+    read_members,
+)
 from extract.quality import Quality
 from extract.quality import assess as assess_quality
 from extract.tables import apply_table_options, is_table_file
 from rights import DerivedRights, RightsError, derive_job_rights
 from sources import ScannedFile, scan_tree, sync_job
+from sources.filters import path_matches
 from sources.native import NativeItems, is_native, load_items
 from sources.rclone import SyncResult
 from state import DocumentRow, RunRow, StateStore, now_iso
@@ -127,6 +139,9 @@ class JobRunner:
         self._pending: dict[str, int] = {}
         # Off unless QI_EVENTS_TARGET_URL is set; then every change is recorded.
         self.changes = ChangeRecorder(settings, state)
+        self.rebuilds = Rebuilds(state, lambda: self.changes)
+        # Where a run that rebuilds its collection writes to, per run id.
+        self._staging: dict[str, str] = {}
         # Per-document fields of a native source (sources.native), per run id.
         self._run_items: dict[str, NativeItems] = {}
 
@@ -198,6 +213,9 @@ class JobRunner:
             CORRELATION_ID.reset(correlation)
             self._run_rights.pop(run.run_id, None)
             self._run_items.pop(run.run_id, None)
+            self._staging.pop(run.run_id, None)
+            # Only a rebuild the run did not switch to: what was searched stays.
+            self.rebuilds.abandon(run.run_id)
 
         self._data_classes.pop(run.run_id, None)
         if run.status == "running":
@@ -278,6 +296,11 @@ class JobRunner:
                 log.warning("[%s] rights: %s", job.id, message)
                 self._state.add_event(run.run_id, "warning", f"rights: {message}")
 
+        if not dry_run:
+            # Before anything is written: a switch that was cut short still replaces
+            # the points of the collection.
+            self.rebuilds.settle(writer, collection, job)
+
         # Phase 2: embedding probe and collection preparation.
         assert job.embedding.model is not None  # guaranteed by the loader
         model = job.embedding.model
@@ -295,16 +318,29 @@ class JobRunner:
         if not dry_run:
             self.changes.begin(job, run.run_id, full=mode == "full")
 
+        live = writer
+        rebuilds = False
+        whole = mode == "full" and scope == "collection"
         if not dry_run:
-            if mode == "full" and scope == "collection":
-                # The supported way to change a collection's model/dimension.
-                writer.recreate_collection(collection, vector_dim, hybrid=job.target.hybrid)
-                self._state.delete_documents_for_collection(collection)
-                writer.upsert_meta(collection, model, vector_dim)
-            elif mode == "full":
-                # Forget job state so every document re-extracts and re-embeds.
-                self._state.delete_documents_for_job(job.id)
-            writer.ensure_collection(collection, vector_dim, model, hybrid=job.target.hybrid)
+            rebuilds = whole and self.rebuilds.needed(
+                writer, collection, vector_dim, model, hybrid=job.target.hybrid
+            )
+            if rebuilds:
+                # The supported way to change a collection's model/dimension: built
+                # next to the searched one, which stays until the switch.
+                self.changes.hold(run.run_id)
+                staged = self.rebuilds.begin(writer, job, run, model, vector_dim)
+                self._staging[run.run_id] = staged.staging
+                writer = staged
+            else:
+                # Forget the state so every document re-extracts and re-embeds. Points
+                # are overwritten in place, and the sweep removes the rest. A whole
+                # collection is forgotten further down, once its rights are current.
+                if mode == "full" and not whole:
+                    self._state.delete_documents_for_job(job.id)
+                writer.ensure_collection(collection, vector_dim, model, hybrid=job.target.hybrid)
+                if whole:
+                    writer.ensure_text_index(collection)
 
         # Phase 3: scan.
         scan_root = (
@@ -322,14 +358,26 @@ class JobRunner:
             # Before any document is written: a provider that fails fails the run,
             # it never falls back to rights the job did not derive.
             self._derive_rights(job, run, files, dry_run=dry_run)
+        if rebuilds:
+            self._reconcile_searched(
+                live, job, run, files, self._state.parked_documents(job.id)
+            )
+        elif whole and not dry_run:
+            self._reconcile_searched(
+                live, job, run, files, self._state.list_documents(job.id)
+            )
+            self._state.delete_documents_for_collection(collection)
         progress.phase("embedding")
 
         if not dry_run:
             writer.ensure_field_indexes(collection, option_index_fields(job))
+            if job.target.text_index:
+                writer.ensure_text_index(collection)
         base_sha = job_params_sha(job, settings)
         # chunking.table changes the chunks of tables only: other files keep their hash.
         params_sha = with_option_params(base_sha, job, tables=False)
         table_params_sha = with_option_params(base_sha, job)
+        archive_params_sha = archive_params(params_sha, job, settings)
         max_bytes = job.filters.max_file_bytes or settings.max_file_bytes
 
         skipped_blocked = 0
@@ -361,22 +409,32 @@ class JobRunner:
                 if not dry_run:
                     self._drop_blocked(writer, job, run, source)
                 continue
-            if mode == "append" and source in known_sources:
+            name = self._display_name(run, file.rel_path)
+            expand = job.expand_archives and is_archive(name)
+            # A file approved inside a known archive is only reached by reading it.
+            if (
+                mode == "append"
+                and source in known_sources
+                and not (expand and self._member_released(job, source))
+            ):
                 self._count_append_drift(job, run, file, source)
                 continue
+            if expand:
+                file_params_sha = archive_params_sha
+            else:
+                file_params_sha = table_params_sha if is_table_file(name) else params_sha
             seen |= self._process_one(
                 writer,
                 job,
                 run,
                 file,
                 source,
-                table_params_sha
-                if is_table_file(self._display_name(run, file.rel_path))
-                else params_sha,
+                file_params_sha,
                 max_bytes,
                 model,
                 vector_dim,
                 dry_run=dry_run,
+                append=mode == "append",
             )
 
         run.files_done = len(files)
@@ -399,13 +457,50 @@ class JobRunner:
             self._delete_vanished(writer, job, run, collection, seen, force)
             if run.status != "running":
                 return
-        if mode == "full" and not dry_run:
+        if rebuilds:
+            refusal = None if force else self._rebuild_refusal(live, writer, job)
+            if refusal:
+                run.status = "aborted_guard"
+                run.error = f"{refusal}; re-run with force to replace it all the same"
+                self._state.add_event(run.run_id, "error", run.error)
+                return
+            self.rebuilds.switch(live, job, run)
+        elif mode == "full" and not dry_run:
             sweep_job = None if scope == "collection" else job.id
             writer.sweep_stale(collection, run.run_id, sweep_job)
             self.changes.swept(job, run.run_id)
 
         if not dry_run:
-            writer.upsert_meta(collection, model, vector_dim)
+            live.upsert_meta(collection, model, vector_dim)
+
+    def _rebuild_refusal(
+        self, live: QdrantWriter, staged: QdrantWriter, job: JobConfig
+    ) -> str | None:
+        """Why a finished rebuild must not replace the searched collection, if so."""
+        collection = job.target.collection
+        points = live.count_points(collection)
+        if not points:
+            return None
+        # During a rebuild the rows of the job are those of this run.
+        failed = self._state.sources_with_status(job.id, "failed_extract")
+        failed |= self._state.sources_with_status(job.id, "failed_embed")
+        if failed:
+            # Asked of the searched collection itself: after a failed update the row of
+            # a document no longer tells that its last good version is still searched.
+            searched = live.facet_sources(collection, job.id, limit=points)
+            indexed = self._state.sources_with_status(job.id, "indexed")
+            lost = sorted(each for each in searched - indexed if is_covered(each, failed))
+            if lost:
+                named = ", ".join(lost[:3]) + (", …" if len(lost) > 3 else "")
+                return (
+                    f"{len(lost)} of the documents searched in '{collection}' failed in the "
+                    f"rebuild ({named}), so the collection stays as it is"
+                )
+        if not staged.count_points(collection):
+            return (
+                f"the rebuild of '{collection}' holds no points, so the collection stays as it is"
+            )
+        return None
 
     def _derive_rights(
         self, job: JobConfig, run: RunRow, files: Sequence[ScannedFile], *, dry_run: bool
@@ -417,6 +512,41 @@ class JobRunner:
         self._run_rights[run.run_id] = rights
         if not dry_run:
             self._state.save_job_rights(job.id, run.run_id, rights.as_dict())
+
+    def _reconcile_searched(
+        self,
+        live: QdrantWriter,
+        job: JobConfig,
+        run: RunRow,
+        files: Sequence[ScannedFile],
+        rows: Sequence[DocumentRow],
+    ) -> None:
+        """Bring the rights of the points searched during a rebuild up to date.
+
+        They stay searchable for as long as the rebuild takes, so a right withdrawn
+        before it must not hold until the switch, or until the run has reached the
+        document. ``rows`` describe these points: the parked ones, or those of the
+        state before a rebuild in place forgets them.
+        """
+        paths = {job.source_uri(file.rel_path): file.rel_path for file in files}
+        stale: dict[str, tuple[str | None, list[str]]] = {}
+        for row in rows:
+            # An embedded document has the rights of the file it is in; the name of
+            # that file may contain the separator itself.
+            owner = row.source
+            while owner not in paths and "!" in owner:
+                owner = owner.rsplit("!", 1)[0]
+            if owner not in paths:
+                continue
+            sha = access_sha(self._access_payload(job, run, paths[owner]))
+            if row.rights_sha != sha:
+                stale.setdefault(paths[owner], (sha, []))[1].append(row.source)
+        managed = (*ACCESS_FIELDS, *getattr(job.source, "item_fields", ()))
+        for rel_path, (sha, sources) in stale.items():
+            access = self._access_payload(job, run, rel_path)
+            live.set_access(job.target.collection, job.id, sources, access, managed)
+            self._state.set_parked_rights(job.id, sources, sha)
+            self._access_updates[run.run_id] = self._access_updates.get(run.run_id, 0) + 1
 
     def _access_payload(self, job: JobConfig, run: RunRow, rel_path: str) -> dict[str, Any]:
         """The fields of a file that change without re-embedding.
@@ -605,14 +735,28 @@ class JobRunner:
         vector_dim: int,
         *,
         dry_run: bool,
+        append: bool,
     ) -> set[str]:
         """Returns every source this file accounts for (itself + embedded)."""
+        if not dry_run:
+            # A file inside this one, blocked while a run was embedding it.
+            prefix = source + "!"
+            for each in sorted(self._state.blocked_sources(job.id)):
+                if each.startswith(prefix):
+                    self._drop_blocked(writer, job, run, each)
         state_row = self._state.get_document(job.id, source)
         # First, whatever becomes of the file below: a version that fails to
         # extract or embed, or is skipped now, leaves the points of the last good
         # version searchable, and those must not keep rights that were withdrawn.
         if state_row is not None:
             self._reconcile_access(writer, job, run, state_row, file, source, dry_run=dry_run)
+        elif is_archive(self._display_name(run, file.rel_path)):
+            # A first read that broke off leaves files of the archive indexed
+            # while the archive has no row to reach them through.
+            for each in sorted(self._embedded_sources_in_state(job, source)):
+                row = self._state.get_document(job.id, each)
+                if row is not None:
+                    self._reconcile_access(writer, job, run, row, file, each, dry_run=dry_run)
         written_rights = state_row.rights_sha if state_row is not None else None
 
         if file.size > max_bytes:
@@ -630,11 +774,13 @@ class JobRunner:
             return {source}
 
         # Released while it waited for review: index it, even though the file is unchanged.
+        name = self._display_name(run, file.rel_path)
+        expand = job.expand_archives and is_archive(name)
         released = (
             state_row is not None
             and state_row.status == "pending_review"
             and self._released(job, source)
-        )
+        ) or (expand and state_row is not None and self._member_released(job, source))
 
         # Stage 1: same stat and same params — untouched, zero I/O.
         if (
@@ -664,19 +810,55 @@ class JobRunner:
             run.docs_unchanged += 1
             return {source} | self._embedded_sources_in_state(job, source)
 
+        if expand:
+            return self._process_archive(
+                writer, job, run, file, source, params_sha, content_sha, state_row,
+                max_bytes, model, dry_run=dry_run, append=append,
+            )  # fmt: skip
+        if is_archive(name) and not dry_run:
+            # expand_archives was switched off: its documents go with it.
+            for member in sorted(self._embedded_sources_in_state(job, source)):
+                self._forget_document(writer, job, run, member)
+        return self._process_content(
+            writer, job, run, file, source, file.rel_path, name, params_sha, content_sha,
+            state_row, model, dry_run=dry_run,
+        )  # fmt: skip
+
+    def _process_content(
+        self,
+        writer: QdrantWriter,
+        job: JobConfig,
+        run: RunRow,
+        file: ScannedFile,
+        source: str,
+        rel_path: str,
+        name: str,
+        params_sha: str,
+        content_sha: str,
+        state_row: DocumentRow | None,
+        model: str,
+        *,
+        dry_run: bool,
+        in_archive: bool = False,
+    ) -> set[str]:
+        """Extract, check and index one document whose content changed.
+
+        ``file`` is a scanned file or a member of an archive; for a member its
+        ``rel_path`` is the archive's, which decides the rights, and ``rel_path``
+        names the member itself.
+        """
+        written_rights = state_row.rights_sha if state_row is not None else None
         try:
             processed = process_file(
                 file.abs_path,
-                self._display_name(run, file.rel_path),
+                name,
                 job.chunking,
                 self._settings,
                 self._tika,
                 extraction=job.extraction,
                 docling=self._docling,
             )
-            processed = apply_table_options(
-                processed, self._display_name(run, file.rel_path), job.chunking
-            )
+            processed = apply_table_options(processed, name, job.chunking)
         except (TikaError, DoclingError) as exc:
             run.docs_failed += 1
             if not dry_run:
@@ -689,6 +871,7 @@ class JobRunner:
                     params_sha,
                     content_sha=content_sha,
                     last_error=str(exc),
+                    rel_path=rel_path,
                     rights_sha=written_rights,
                 )
             self._state.add_event(
@@ -714,6 +897,7 @@ class JobRunner:
                     params_sha,
                     content_sha=content_sha,
                     media_type=processed.media_type,
+                    rel_path=rel_path,
                     rights_sha=written_rights,
                     extraction=processed.extraction,
                 )
@@ -739,6 +923,7 @@ class JobRunner:
                     params_sha,
                     content_sha=content_sha,
                     media_type=processed.media_type,
+                    rel_path=rel_path,
                     rights_sha=written_rights,
                     extraction=processed.extraction,
                 )
@@ -761,7 +946,9 @@ class JobRunner:
             run.docs_unchanged += 1
             return {source} | self._embedded_sources_in_state(job, source)
 
-        if self._waits_for_review(job, state_row, source, quality):
+        # An archive was released as a whole; of its members only flagged ones wait.
+        reviewed = not in_archive or job.review == "flagged"
+        if reviewed and self._waits_for_review(job, state_row, source, quality):
             self._pending[run.run_id] = self._pending.get(run.run_id, 0) + 1
             if not dry_run:
                 self._save_row(
@@ -774,6 +961,7 @@ class JobRunner:
                     content_sha=content_sha,
                     text_sha=text_sha,
                     media_type=processed.media_type,
+                    rel_path=rel_path,
                     rights_sha=written_rights,
                 )
             return {source}
@@ -795,7 +983,7 @@ class JobRunner:
             run,
             file,
             source,
-            file.rel_path,
+            rel_path,
             processed.chunks,
             processed,
             params_sha,
@@ -805,9 +993,182 @@ class JobRunner:
         )
         if indexed and job.expand_embedded and processed.embedded:
             produced |= self._index_embedded(
-                writer, job, run, file, source, processed, params_sha, content_sha, model
+                writer, job, run, file, source, rel_path, processed, params_sha, content_sha,
+                model,
             )
         return produced
+
+    # ── archives ─────────────────────────────────────────────────────────────
+
+    def _member_released(self, job: JobConfig, source: str) -> bool:
+        """Whether a member of an archive waited for review and may be indexed now."""
+        prefix = source + "!"
+        return any(
+            member.startswith(prefix) and self._released(job, member)
+            for member in self._state.sources_with_status(job.id, "pending_review")
+        )
+
+    def _process_archive(
+        self,
+        writer: QdrantWriter,
+        job: JobConfig,
+        run: RunRow,
+        file: ScannedFile,
+        source: str,
+        params_sha: str,
+        content_sha: str,
+        state_row: DocumentRow | None,
+        max_bytes: int,
+        model: str,
+        *,
+        dry_run: bool,
+        append: bool,
+    ) -> set[str]:
+        """Every file of an archive becomes its own document under ``archive!path``.
+
+        The archive's own row is written last, so a run that stops halfway reads
+        the archive again; members that did not change are not embedded again.
+        An ``append`` run adds files only: it updates and removes none.
+        """
+        known = self._embedded_sources_in_state(job, source)
+        rights = state_row.rights_sha if state_row is not None else None
+
+        if self._waits_for_review(job, state_row, source, Quality(flags=[])):
+            self._pending[run.run_id] = self._pending.get(run.run_id, 0) + 1
+            if not dry_run:
+                self._save_row(
+                    job, run, file, source, "pending_review", params_sha,
+                    content_sha=content_sha, media_type=ARCHIVE_MEDIA_TYPE, rights_sha=rights,
+                )  # fmt: skip
+            return {source} | known
+
+        settings = self._settings
+        limits = ArchiveLimits(
+            max_entries=settings.archive_max_entries,
+            max_total_bytes=settings.archive_max_bytes,
+            max_ratio=settings.archive_max_ratio,
+            max_member_bytes=max_bytes,
+        )
+        # Below the cache, which is sized for documents. A label never starts with
+        # a dot, so no job scans it; one run per job uses the folder at a time.
+        workdir = Path(settings.cache_dir) / ".archives" / job.id
+        blocked = self._state.blocked_sources(job.id)
+        base_sha = job_params_sha(job, settings)
+        shown = self._display_name(run, file.rel_path)
+        current: set[str] = set()
+        try:
+            for member in read_members(file.abs_path, workdir, limits):
+                # Excludes apply inside an archive as well. Includes do not: the
+                # archive itself was included, its members have other names.
+                if not path_matches(
+                    FiltersConfig(exclude=job.filters.exclude), f"{shown}/{member.name}"
+                ):
+                    continue
+                member_source = f"{source}!{member.name}"
+                current.add(member_source)
+                current |= {each for each in known if each.startswith(member_source + "!")}
+                if member.path is None:
+                    self._state.add_event(
+                        run.run_id,
+                        "warning",
+                        f"left out of the archive: {member.reason}",
+                        source=member_source,
+                    )
+                    continue
+                if member_source in blocked:
+                    continue
+                current |= self._process_member(
+                    writer, job, run, file, member_source, member, base_sha, model,
+                    dry_run=dry_run, append=append,
+                )  # fmt: skip
+        except ArchiveError as exc:
+            run.docs_failed += 1
+            if not dry_run:
+                self._save_row(
+                    job, run, file, source, "failed_extract", params_sha,
+                    content_sha=content_sha, media_type=ARCHIVE_MEDIA_TYPE,
+                    last_error=str(exc), rights_sha=rights,
+                )  # fmt: skip
+            self._state.add_event(run.run_id, "error", str(exc), source=source)
+            return {source} | known | current
+
+        if append:
+            current |= known
+        if not dry_run:
+            for gone in sorted(known - current):
+                self._forget_document(writer, job, run, gone)
+            # After an append run over a changed archive the row keeps the old
+            # state, so that the next upsert run still sees the change.
+            outdated = (
+                append
+                and state_row is not None
+                and state_row.status == "indexed"
+                and state_row.content_sha != content_sha
+            )
+            if not outdated:
+                self._save_row(
+                    job, run, file, source, "indexed", params_sha,
+                    content_sha=content_sha, media_type=ARCHIVE_MEDIA_TYPE,
+                    rights_sha=access_sha(self._access_payload(job, run, file.rel_path)),
+                )  # fmt: skip
+        return {source} | current
+
+    def _forget_document(
+        self, writer: QdrantWriter, job: JobConfig, run: RunRow, source: str
+    ) -> None:
+        """Take one document out of the index and the state."""
+        writer.delete_by_source(job.target.collection, job.id, source)
+        self._state.delete_document(job.id, source)
+        run.docs_deleted += 1
+        self.changes.removed(job, run.run_id, source)
+
+    def _process_member(
+        self,
+        writer: QdrantWriter,
+        job: JobConfig,
+        run: RunRow,
+        file: ScannedFile,
+        source: str,
+        member: ArchiveMember,
+        base_sha: str,
+        model: str,
+        *,
+        dry_run: bool,
+        append: bool,
+    ) -> set[str]:
+        assert member.path is not None
+        params_sha = with_option_params(base_sha, job, tables=is_table_file(member.name))
+        content_sha = sha256_file(member.path)
+        row = self._state.get_document(job.id, source)
+        if append and row is not None and row.status == "indexed":
+            run.docs_unchanged += 1
+            return {source}
+        settled = row is not None and (
+            row.status == "indexed"
+            or row.status.startswith("skipped_")
+            or (row.status == "pending_review" and not self._released(job, source))
+        )
+        if (
+            row is not None
+            and settled
+            and row.params_sha == params_sha
+            and row.content_sha == content_sha
+        ):
+            if row.status == "pending_review":
+                self._pending[run.run_id] = self._pending.get(run.run_id, 0) + 1
+            else:
+                run.docs_unchanged += 1
+            return {source}
+        content = ScannedFile(
+            rel_path=file.rel_path,
+            abs_path=member.path,
+            size=member.size,
+            mtime_ns=file.mtime_ns,
+        )
+        return self._process_content(
+            writer, job, run, content, source, f"{file.rel_path}!{member.name}", member.name,
+            params_sha, content_sha, row, model, dry_run=dry_run, in_archive=True,
+        )  # fmt: skip
 
     def _index_document(
         self,
@@ -886,6 +1247,8 @@ class JobRunner:
         # Over the chunks that are really written, so a chunk split further on
         # the way still gets its own pages.
         pages = page_ranges(processed.text, processed.page_starts or [], chunks)
+        has_headings = processed.format_class == "markdown" or processed.extraction == "docling"
+        sections = section_paths(processed.text, chunks) if has_headings else [None] * len(chunks)
         points = []
         for index, (chunk, vector) in enumerate(zip(chunks, vectors, strict=True)):
             payload: dict[str, object] = {
@@ -912,6 +1275,9 @@ class JobRunner:
             page = pages[index]
             if page is not None:
                 payload["page_start"], payload["page_end"] = page
+            section = sections[index]
+            if section is not None:
+                payload["section"] = section
             payload.update(access)
             payload.update(extras[index])
             payload.update(job.target.extra_payload)
@@ -1040,6 +1406,7 @@ class JobRunner:
         run: RunRow,
         file: ScannedFile,
         parent_source: str,
+        parent_path: str,
         processed: ProcessedFile,
         params_sha: str,
         content_sha: str,
@@ -1074,7 +1441,7 @@ class JobRunner:
                 run,
                 file,
                 embedded_source,
-                f"{file.rel_path}!{embedded.name}",
+                f"{parent_path}!{embedded.name}",
                 chunks,
                 sub,
                 params_sha,
@@ -1160,7 +1527,7 @@ class JobRunner:
         self._state.upsert_document(
             DocumentRow(
                 job_id=job.id,
-                collection=job.target.collection,
+                collection=self._staging.get(run.run_id, job.target.collection),
                 source=source,
                 rel_path=rel_path or file.rel_path,
                 size=file.size,

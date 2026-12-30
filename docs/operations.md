@@ -75,6 +75,9 @@ why.
 | `QI_EMBED_RETRIES` | `3` | retries before a run fails |
 | `QI_EMBED_RPS` | `0` | token-bucket rate limit, `0` disables it |
 | `QI_MAX_FILE_BYTES` | `209715200` | larger files become `skipped_too_large` |
+| `QI_ARCHIVE_MAX_ENTRIES` | `5000` | entries of a ZIP archive a job expands; beyond a limit it is refused ([Archives](jobs-yaml.md#archives)) |
+| `QI_ARCHIVE_MAX_BYTES` | `2147483648` | bytes of all its files unpacked |
+| `QI_ARCHIVE_MAX_RATIO` | `100` | its unpacked size in relation to the archive |
 | `QI_SHEET_ROWS` | `40` | data rows per spreadsheet chunk |
 | `QI_MIN_CHARS_PER_PAGE` | `100` | scanned-PDF heuristic |
 | `QI_LOCK_TIMEOUT` | `60` | seconds to wait for the collection lock |
@@ -240,7 +243,8 @@ The class is not written into the point payloads.
 | web | `.html .htm .xml` | Tika | paragraph window |
 | email | `.eml .msg` | Tika | body; attachments with `expand_embedded` |
 | image | `.png .jpg .jpeg .tiff` | Tika OCR (`-full` only) | paragraph window |
-| archive | `.zip .tar .7z` | not ingested | — |
+| archive | `.zip` | its files, each by its own class, with [`expand_archives`](jobs-yaml.md#archives); otherwise not ingested | per file |
+| archive | `.tar .7z` | not ingested | — |
 
 A PDF is requested from Tika as `/rmeta/xml` instead of `/rmeta/text`: the
 same parse as XHTML, in which every page is a `<div class="page">`. The text
@@ -278,6 +282,8 @@ a release forces a clean re-embedding on the next run.
 | **docling-serve fails on a document** | with `extraction.fallback: true` (the default) the same file is extracted with Tika and a warning names the reason; with `false` the document becomes `failed_extract`. The run continues either way |
 | **Embeddings endpoint dies mid-run** | the batch is retried `QI_EMBED_RETRIES` times, then the run fails. Committed documents stay; **no sweep, no delete phase**. The next run resumes at the first uncommitted document |
 | **Dimension conflict** | `ensure_collection` raises before any write, naming the existing dimension, the model's dimension, and the way out (`full_scope: collection`) |
+| **Rebuild for another model fails, or the container stops** | the collection is searched as before; `_rebuild_<hash>` is removed at the end of the run or at the next startup. If the stop hit the switch itself, the next startup finishes it ([modes.md](modes.md#changing-the-model-without-an-empty-collection)) |
+| **A searched document fails during a rebuild for another model** | the run ends as `aborted_guard` and the collection is searched as before; remove the cause and run again, or force the run ([modes.md](modes.md#changing-the-model-without-an-empty-collection)) |
 | **Collection declares an unknown data class** | the run embeds with `professional_secret` (fail closed) and records a warning event naming the value; a gateway that does not clear the model for that class rejects the requests, and the run fails like any embedding failure |
 | **Two jobs, one collection, different models** | a validation error at load time, visible under `GET /v1/config`. Second line of defense: `ensure_collection` compares against `_collection_meta` |
 | **rclone auth failure** | non-zero exit ⇒ `status=failed`, `sync_stderr_tail` stored, the scan phase is never entered, **nothing is deleted** |
@@ -411,20 +417,24 @@ run that no longer exists; that is cosmetic.
 ## State database
 
 `ingest.db` below `QI_STATE_DIR` holds the documents a job tracks and the run
-history. Its schema migrates **forward only**: at startup every step above the
-stored version is applied in one transaction, and a database written by a newer
-release is refused instead of read. Going back to an older release therefore
-means restoring the state volume from before the upgrade (or starting with an
-empty one, see the failure scenarios above).
+history. Its schema migrates **forward only**: at startup every step the
+database has not received is applied in one transaction, and a database written
+by a newer release is refused instead of read. If one step fails, none is kept.
+Going back to an older release therefore means restoring the state volume from
+before the upgrade (or starting with an empty one, see the failure scenarios
+above).
 
 | Version | Change |
 |---|---|
 | 1 | `documents`, `runs`, `run_events`, `schema_meta` |
 | 2 | progress columns of a run (`dry_run`, `files_done`, `phase`, `current`) |
 | 3 | `documents.rights_sha`, the access fields last written |
+| 4 | `job_rights`, the rights a rights provider derived at a job's last run |
 | 5 | `documents.extraction`, the extractor of a document (`native`, `tika`, `docling`); `NULL` for rows written before |
+| 6 | `document_quality`, `document_approvals`, `document_blocks`, `change_ledger`, `change_outbox` |
+| 7 | `documents_parked`, the rows of a collection while it is rebuilt |
 
-Version 4 is not used. No step changes `params_sha`, so an upgrade never
+No step changes `params_sha`, so an upgrade never
 re-embeds a document by itself.
 
 ## Tuning the chunking
@@ -561,7 +571,7 @@ container is never restart-looped by its own healthcheck. Read the body:
 ```json
 {
   "status": "degraded",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "jobs_loaded": 0,
   "config_error": "jobs_file: jobs.yaml not found",
   "deps": {"qdrant": true, "embeddings": true, "tika": false},

@@ -1,6 +1,7 @@
 """The MCP tool surface: mode downgrade rule and in-process tool calls."""
 
 import json
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -10,7 +11,7 @@ from catalog.schema import JobConfig
 from mcp_app import ModeNotAllowedError, resolve_trigger_mode
 
 from conftest import ApiHarness
-from support import make_job
+from support import make_job, write_connections
 
 EXPECTED_TOOLS = {
     "list_ingest_jobs",
@@ -180,12 +181,18 @@ async def test_unknown_job_is_an_error(api: ApiHarness, mcp_server: FastMCP) -> 
 
 
 async def test_collections_and_config_reload(
-    api: ApiHarness, mcp_server: FastMCP
+    api: ApiHarness, mcp_server: FastMCP, tmp_path: Path
 ) -> None:
     api.write_jobs_yaml(api.default_job())
     api.engine.startup(fire_startup_runs=False)
     async with Client(mcp_server) as client:
         collections = _payload(await client.call_tool("list_ingest_collections", {}))
         assert collections["collections"][0]["collection"] == "col-a"
+        write_connections(
+            tmp_path,
+            {"name": "db-a", "url": "http://qdrant.test:6333"},
+            {"name": "db-b", "url": "http://other.test:6333"},
+        )
         config = _payload(await client.call_tool("reload_ingest_config", {}))
         assert config["valid"] is True
+        assert config["connections"]["count"] == 2

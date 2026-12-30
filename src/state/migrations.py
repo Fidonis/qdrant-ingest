@@ -178,6 +178,36 @@ _V6: tuple[str, ...] = (
     "CREATE INDEX idx_change_outbox_due ON change_outbox(state, next_attempt_at)",
 )
 
+# V7: the rows of a collection that is being rebuilt. The run writes the rows of the
+# new points into `documents`; these come back if it is given up (engine.rebuild). A
+# column added to `documents` has to be added here as well.
+_V7: tuple[str, ...] = (
+    # Spelled out, not copied from `documents`: which columns that table has at this
+    # point depends on the order the versions arrived in.
+    """
+    CREATE TABLE documents_parked (
+      job_id       TEXT    NOT NULL,
+      collection   TEXT    NOT NULL,
+      source       TEXT    NOT NULL,
+      rel_path     TEXT    NOT NULL,
+      size         INTEGER NOT NULL,
+      mtime_ns     INTEGER NOT NULL,
+      content_sha  TEXT    NOT NULL,
+      text_sha     TEXT,
+      params_sha   TEXT    NOT NULL,
+      media_type   TEXT,
+      chunk_count  INTEGER NOT NULL DEFAULT 0,
+      status       TEXT    NOT NULL,
+      last_error   TEXT,
+      last_run_id  TEXT    NOT NULL,
+      indexed_at   TEXT    NOT NULL,
+      rights_sha   TEXT,
+      extraction   TEXT,
+      PRIMARY KEY (job_id, source)
+    )
+    """,
+)
+
 MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = (
     (1, _V1),
     (2, _V2),
@@ -185,6 +215,7 @@ MIGRATIONS: tuple[tuple[int, tuple[str, ...]], ...] = (
     (4, _V4),
     (5, _V5),
     (6, _V6),
+    (7, _V7),
 )
 
 LATEST_VERSION = MIGRATIONS[-1][0]

@@ -95,7 +95,10 @@ def test_failed_result_status_is_terminal(sample: Path) -> None:
 def test_partial_success_is_used(sample: Path) -> None:
     fake = FakeDocling()
     fake.result_status = "partial_success"
-    assert _client(fake).convert(sample).text
+    result = _client(fake).convert(sample)
+    assert result.text
+    # Used, but not silently: the quality check flags the document as partial.
+    assert result.exceptions == ["docling converted only a part of the document"]
 
 
 def test_submit_retries_5xx_then_succeeds(sample: Path) -> None:

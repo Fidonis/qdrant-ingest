@@ -8,7 +8,12 @@ collection — and create_payload_index is idempotent.
 from typing import TYPE_CHECKING
 
 from qdrant_client import QdrantClient
-from qdrant_client.models import PayloadSchemaType
+from qdrant_client.models import (
+    PayloadSchemaType,
+    TextIndexParams,
+    TextIndexType,
+    TokenizerType,
+)
 
 if TYPE_CHECKING:
     from catalog.schema import JobConfig
@@ -26,6 +31,10 @@ PAYLOAD_INDEX_FIELDS: tuple[str, ...] = (
 )
 
 
+# The chunk text, searched by the keyword search of qdrant-mcp-rbac.
+TEXT_FIELD = "text"
+
+
 def ensure_payload_indexes(client: QdrantClient, collection: str) -> None:
     for field in PAYLOAD_INDEX_FIELDS:
         client.create_payload_index(
@@ -34,6 +43,30 @@ def ensure_payload_indexes(client: QdrantClient, collection: str) -> None:
             field_schema=PayloadSchemaType.KEYWORD,
             wait=True,
         )
+
+
+def ensure_text_index(client: QdrantClient, collection: str) -> bool:
+    """The full-text index on the chunk text; True when it was created.
+
+    With it a keyword search finds whole words in any order, without it only the
+    exact character sequence. An index that exists is left as it is, whoever made
+    it: replacing one rebuilds it over the whole collection.
+    """
+    info = client.get_collection(collection)
+    if TEXT_FIELD in (getattr(info, "payload_schema", None) or {}):
+        return False
+    client.create_payload_index(
+        collection_name=collection,
+        field_name=TEXT_FIELD,
+        field_schema=TextIndexParams(
+            type=TextIndexType.TEXT,
+            tokenizer=TokenizerType.WORD,
+            lowercase=True,
+            phrase_matching=True,
+        ),
+        wait=True,
+    )
+    return True
 
 
 def option_index_fields(job: "JobConfig") -> dict[str, PayloadSchemaType]:

@@ -10,6 +10,7 @@ from store.qdrant_writer import (
     QdrantWriter,
     point_vector,
 )
+from store.staged import StagedWriter
 
 __all__ = [
     "META_NAMESPACE",
@@ -19,6 +20,7 @@ __all__ = [
     "HybridUnsupportedError",
     "ModelMismatchError",
     "QdrantWriter",
+    "StagedWriter",
     "make_meta_point",
     "meta_point_id",
     "point_id",
